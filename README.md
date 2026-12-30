@@ -265,9 +265,10 @@ and unread. The kit does not advise it.
 
 ### Remove
 
-A running session loses a tool as soon as its link is gone: secret-scrub stops masking in it, push-guard stops asking. So end
-your sessions before you remove one of these two. With another tool a session may show an error about the missing file until
-you type `/reload-plugins` in it.
+End your sessions first. A running one loses a tool as soon as its link is gone, mostly without a word: secret-scrub no longer
+masks in it, push-guard no longer asks, its next commands run without command-cap's cap, and a session that compact-hold holds
+past the limit is compacted at its next request. idle-compact and side-look can write again into the folder that you have just
+deleted. In a session that goes on all the same, type `/reload-plugins`, or it may show an error about the missing file.
 
 For each tool, first what stands below for it, then its link:
 
@@ -375,8 +376,8 @@ If you made the supervising session in pi:
 - `rm -r ~/.pi/pilot` deletes its settings, its guard and its sessions. Of what you linked in there only the links go.
 - Its own folder, `~/pilot`, holds its notes and its git history: keep it or delete it. The file with its API key is yours, too.
 
-**command-cap.** The commands of a running session go on without a cap; the total for all commands holds until the machine
-restarts.
+**command-cap.** What a running session starts from then on has no cap and doesn't count in the total for all commands. That
+limit stays set until the machine restarts, for the commands that still run under it.
 
 - `dropkey .env.COMMAND_CAP_ONE` and `dropkey .env.COMMAND_CAP_FREE`, if you set these numbers.
 - In pi, take out the line `shellCommandPrefix` in its settings.json.
@@ -471,7 +472,7 @@ The license is the GNU GPL, version 3 or later ([LICENSE](LICENSE)). Eight rules
 ### Claude Code versions and `stable`
 
 [tested-claude-code-version](tested-claude-code-version) names the newest Claude Code on which all tools passed `make test`,
-`make self-test` and their [live checks](docs/live-checks.md), and on which sessions then ran for 24 hours. That long, because a
+`make self-test` and their [live checks](docs/live-checks.md), and on which sessions have run for 24 hours. That long, because a
 change in Claude Code once showed only after eleven hours of idle sessions.
 
 Work goes to `master`. `stable` moves only to a commit of it that passed all of this.
