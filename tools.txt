@@ -1,0 +1,11 @@
+compact-hold
+side-look
+idle-compact
+push-guard
+ask-hold
+permission-timeout
+agent-handover
+statusline
+secret-scrub
+tell
+command-cap

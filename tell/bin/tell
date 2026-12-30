@@ -1,0 +1,180 @@
+#!/usr/bin/env -S python3 -I
+"""tell: a message to another agent session on this machine, by its name.
+
+    tell NAME TEXT     put TEXT in single quotes; - as TEXT reads it from standard input
+
+NAME is a running Claude Code session that you named (/rename, or claude --name), else a pi session that runs tell's
+extension (tell/pi/index.ts), whether it runs now or not. An unknown name is answered with the names that can be told.
+When a session of that name has a record but its process is not seen (it ended, or it can't be seen from here), the answer
+says so.
+The message says who sent it, and that it is not the user, before the text and after it; a line of the text that begins as
+the line after it does gets "> " in front. Control characters other than newline and tab are left out of the text.
+
+Exit 0: the text was handed to the session, or left in its inbox folder. Whether it was read is not known. Exit 1: nothing was
+sent, and stderr says why.
+"""
+import json
+import os
+import re
+import shlex
+import socket
+import sys
+import time
+
+# A Claude Code session reads messages from an inbox socket, and any program of the same user may write there
+# (https://code.claude.com/docs/en/cross-session-messaging, "The session's inbox socket"). Three things are not documented and
+# can change; the first two were seen on 2.1.337, 2.1.354 and 2.1.355, and the kit's live check at each new version looks at
+# them:
+# - a running session's record is <config folder>/sessions/<pid>.json, with its `name`, `nameSource` ("user" for a name the user
+#   gave), `pid`, `procStart` (the process's start time, as in /proc/<pid>/stat), `startedAt` and `messagingSocketPath`. The
+#   `.key` files beside the records are keys of sockets: never opened;
+# - the line a session takes: {"type": "user", "message": {"role": "user", "content": TEXT}}, and its longest, newline
+#   included, is 1048576 characters as JavaScript counts them (an emoji is two). A longer one is dropped without an answer;
+#   only the session's debug log says so: "Line exceeded 1048576 chars" (seen on 2.1.355). A pi session gets no longer one
+#   either: 5 MB in one message made every later request of it too long, and neither a compaction nor a restart helped (1.11.0);
+# - whether a session has an inbox socket at all, and whether it takes any message: either can be off.
+SESSIONS = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'sessions')
+INBOXES = os.path.expanduser('~/.local/state/tell')  # one folder for each pi session; tell/pi/index.ts makes and reads it
+# A guard against a hang: a running session takes the line at once. A session that is stopped (Ctrl-Z) takes no more than its
+# socket holds, and an agent that waits for ever helps nobody.
+SECONDS = 10
+LINE = 1 << 20  # that longest line
+# In pi a message reaches the terminal as it is: the escape codes of a pasted log cleared the screen and wrote the clipboard.
+CONTROL = re.compile(r'[^\t\n -~\xa0-\U0010ffff]')
+
+
+def record(path):
+    """A session's record, or {} when it is gone or is none."""
+    try:
+        with open(path, 'rb') as file:
+            found = json.loads(file.read())
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def stat(pid):
+    """The fields of /proc/<pid>/stat behind the process's name, which can hold blanks and brackets; [] when it is gone."""
+    try:
+        with open(f'/proc/{pid}/stat', 'rb') as file:
+            return file.read().rpartition(b')')[2].split()
+    except OSError:
+        return []
+
+
+def runs(session):
+    """Whether the record's own process runs: a crashed session leaves its record, and its pid can be another's by now."""
+    pid = session.get('pid')
+    fields = stat(pid) if isinstance(pid, int) and pid > 1 else []
+    return bool(fields) and str(session.get('procStart') or fields[19].decode()) == fields[19].decode()
+
+
+def listing(folder, notes):
+    try:
+        return sorted(os.listdir(folder))
+    except OSError as error:
+        if folder == SESSIONS or not isinstance(error, FileNotFoundError):  # no INBOXES: no pi session ever had one
+            notes.append(f'  (not looked in: {folder}: {error.strerror})')
+        return []
+
+
+def known(notes):
+    """The names that can be told: {name: its running sessions, newest last} and the names of the inbox folders; and the names
+    of the sessions with a record whose process is not seen: it ended, or it runs where this one can't look (tell runs in a
+    container or a sandbox, say)."""
+    sessions, unseen = {}, set()
+    for file in listing(SESSIONS, notes):
+        session = record(os.path.join(SESSIONS, file)) if re.fullmatch(r'[0-9]+\.json', file) else {}
+        if isinstance(session.get('name'), str) and session.get('nameSource') == 'user':
+            if runs(session):
+                sessions.setdefault(session['name'], []).append(session)
+            else:
+                unseen.add(session['name'])
+    for same in sessions.values():
+        same.sort(key=lambda s: s['startedAt'] if isinstance(s.get('startedAt'), (int, float)) else 0)
+    return sessions, [n for n in listing(INBOXES, notes) if n[0] != '.' and os.path.isdir(os.path.join(INBOXES, n))], unseen
+
+
+def sender():
+    """The first and the last line of a message: from the nearest process above this one that is a Claude Code session, else
+    from the pi session of this name."""
+    pid = os.getppid()
+    while pid > 1:
+        session = record(os.path.join(SESSIONS, f'{pid}.json'))
+        if runs(session):
+            break
+        pid = int((stat(pid) or [0, 0])[1])
+    else:
+        session = {'name': os.environ.get('TELL_NAME'), 'nameSource': 'user'}
+    name, way = session.get('name'), ''
+    if name:
+        who = f'the session {" ".join(name.split())}'
+        way = f" (to answer: tell {shlex.quote(name)} 'TEXT')" if session.get('nameSource') == 'user' else ' (it has no name that tell can reach)'
+    else:
+        who = 'a session without a name' if pid > 1 else 'a program'
+    return f'Message from {who}, not from the user{way}:', f'(End of the message from {who}, not from the user.)'
+
+
+def hand(session, line):
+    with socket.socket(socket.AF_UNIX) as inbox:
+        inbox.settimeout(SECONDS)
+        inbox.connect(session['messagingSocketPath'])
+        inbox.sendall(line.encode(errors='replace'))
+
+
+def leave(name, text):
+    """One file for each message, under a dot name until it is whole; the reader takes them in the order of their names."""
+    file = f'{time.time_ns()}-{os.getpid()}'
+    half, whole = (os.path.join(INBOXES, name, n) for n in ('.' + file, file))
+    try:
+        with open(os.open(half, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as out:
+            out.write(text)
+        os.rename(half, whole)
+    except OSError:
+        if os.path.exists(half):
+            os.unlink(half)
+        raise
+
+
+def main(argv):
+    if argv[:1] in (['-h'], ['--help']):
+        return __doc__.strip()
+    if len(argv) < 2:
+        sys.exit("usage: tell NAME TEXT   (TEXT in single quotes, or - to read it from standard input; see tell --help)")
+    name, text = argv[0], ' '.join(argv[1:])
+    raw = sys.stdin.buffer.read() if text == '-' else os.fsencode(text)
+    text = CONTROL.sub('', raw.decode('utf-8', 'replace'))
+    if not text.strip():
+        sys.exit('tell: nothing was sent: the text is empty')
+    text = re.sub(r'(?m)^(?=\(End of the message )', '> ', text)  # or a text could end itself, and what follows pass for the user's
+    first, last = sender()
+    message = '\n'.join([first, text.removesuffix('\n'), last])
+    # characters as they are, not \u escapes, which would make six of one Chinese character
+    line = json.dumps({'type': 'user', 'message': {'role': 'user', 'content': message}}, ensure_ascii=False) + '\n'
+    if len(line.encode('utf-16-le', 'replace')) > 2 * LINE:
+        sys.exit('tell: nothing was sent: the text is too long: a session takes about a million characters; put it into a file and name the file')
+    notes = []
+    sessions, inboxes, unseen = known(notes)
+    try:
+        if name in sessions:
+            *others, session = sessions[name]
+            if not session.get('messagingSocketPath'):
+                sys.exit(f'tell: nothing was sent: {name} runs, but it has no inbox socket: messages between sessions are off there')
+            hand(session, line)
+            newest = f' (the newest of {len(others) + 1} sessions of that name)' if others else ''
+            inbox = f' The pi session {name} got nothing: a running Claude Code session of its name goes before it.' if name in inboxes else ''
+            return f'handed to {name}, a running Claude Code session{newest}. It sends no receipt: it can hold the message until the user approves it there, or drop it.{inbox}'
+        if name in inboxes:
+            leave(name, message)
+            return f'left for {name}: its pi session takes it in within a second or after its current step, or at its next start.'
+    except OSError as error:
+        sys.exit(f'tell: nothing was sent to {name}: {error.strerror or error}')
+    rows = [f'  {n}    a running Claude Code session' for n in sessions]
+    rows += [f'  {n}    a pi session, running or not' for n in inboxes if n not in sessions]
+    can = 'These can be told:' if rows else 'Nobody can be told now.'
+    why = f"the session {name!r} has a record, but its process ended or can't be seen from here" if name in unseen else f'no session is named {name!r}'
+    sys.exit('\n'.join([f'tell: nothing was sent: {why}. {can}', *rows, *notes]))
+
+
+if __name__ == '__main__':
+    print(main(sys.argv[1:]))

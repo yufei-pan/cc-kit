@@ -1,0 +1,6 @@
+{
+  "name": "statusline",
+  "description": "A status line (folder and branch, model and effort, context, plan use, prompt cache, running subagents) that one statusLine setting runs, and the agents command on the Bash tool's PATH",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'inp=$(cat); case $inp in *push*) ;; *) exit 0;; esac; if ans=$(printf %s \"$inp\" | \"$2\"/bin/push-guard hook); then printf %s \"$ans\"; else printf %s \"$1\"; fi' push-guard '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"push-guard did not run, so a command that mentions push is not checked: it waits for your OK.\"}}' \"${CLAUDE_PLUGIN_ROOT}\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

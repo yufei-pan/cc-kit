@@ -1,0 +1,17 @@
+{
+  "modules": ["./register.ts"],
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/claude-scrub hook", "timeout": 30}]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/claude-scrub hook", "timeout": 30}]
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Mask access tokens and passwords in the stored sessions of Claude Code, opencode and pi
+
+[Service]
+Type=oneshot
+# %Y is the folder this file is in, a link to it followed (systemd 251 or later), so the program of the same copy runs.
+ExecStart=%Y/../bin/claude-scrub
+Nice=19
+IOSchedulingClass=idle
+# A run that hangs keeps this unit "activating", and the timer starts no run behind it: nothing would be masked any more,
+# and nothing would say so. So a run that passes this limit is ended, and the next hour's starts. A run saves what it has
+# read only at its end, so a full pass that is ended starts over. The limit stays well above the longest one: 6 h of a
+# single core is about 144 GB at 2.5 minutes of CPU a GB (README). With a slower machine, or more to read:
+# systemctl --user edit claude-scrub.service
+TimeoutStartSec=6h

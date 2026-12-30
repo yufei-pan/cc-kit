@@ -1,0 +1,193 @@
+#!/usr/bin/env -S python3 -I
+"""Hold a Claude Code session's compaction, and the PreCompact hook that honours it.
+
+Sessions compact at a soft limit (autoCompactWindow in settings.json). The hook only acts on a held session: it
+blocks compaction until the session nears the ceiling or the API refuses a request as too long. A hold ends when
+the session compacts, because what it kept is gone. A subagent's own compaction is no business of the hold: it runs.
+Anything the hook can't read lets compaction run, because a blocked compaction after the API refuses a request leaves
+the session stuck.
+"""
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+CEILING = 850_000  # tokens; the model's limit is 1M, and the largest one-step jump seen was 125K
+# The first read from a transcript's end looks for its newest model turn, and each further read takes 8 times more
+# bytes; any size gives the same answer, only the number of reads changes. 1 MiB: in every recent transcript on the
+# author's machine (2026-12-04) the newest turn lay within it, the farthest 954,438 bytes from the end; so one read is
+# the rule.
+TAIL_BYTES = 1 << 20
+ON_WORDS = {'on', 'hold', 'yes', 'enable'}
+OFF_WORDS = {'off', 'release', 'no', 'disable'}
+HELP_WORDS = {'h', 'help'}
+SESSION_ID = re.compile(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+# The one Claude Code error with no way out but compaction, as worded in 2.1.318. An image or a request that's too
+# large prints its own way out, often one that keeps the context, so those must not release a hold.
+RESCUED_BY_COMPACTION = 'prompt is too long'
+ALLOW, BLOCK = 0, 2
+USAGE = """usage: compact-hold [on|off|status] [--json] [session-id]
+  on       keep this session from compacting until about 850K tokens or /compact, which end the hold
+  off      back to compacting at the soft limit
+  status   say whether this session is held (the default)
+  --json   print {"session": "<id>", "held": true|false} instead; exit 0 means it looked, anything else that it didn't
+  The session comes from CLAUDE_CODE_SESSION_ID, or name it to run this from another terminal.
+  compact-hold hook is the plugin's PreCompact hook (hooks/hooks.json)."""
+
+
+def config_dir():
+    return Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+
+
+def hold_path(session_id):
+    """The session's marker file, or None for an id that isn't one."""
+    if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
+        return None
+    return config_dir() / 'compact-holds' / session_id.lower()
+
+
+def transcript_of(session_id):
+    """The session's transcript, or None if there isn't one yet."""
+    return next(config_dir().glob(f'projects/*/{session_id.lower()}.jsonl'), None)
+
+
+def compacted_since(transcript, moment):
+    """Whether the main session fully compacted after this time. A subagent's compaction goes in its own transcript."""
+    with transcript.open('rb') as fh:
+        for line in fh:
+            if b'"compact_boundary"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+                if entry.get('subtype') != 'compact_boundary' or 'messagesSummarized' in entry.get('compactMetadata', {}):
+                    continue  # a partial summary keeps what was chosen; the field is not documented, and not yet seen
+                if datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp() > moment:
+                    return True
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return False
+
+
+def hold_stands(marker, transcript):
+    return marker.exists() and not (transcript and compacted_since(transcript, marker.stat().st_mtime))
+
+
+def newest_turn(path):
+    """The transcript's newest real model turn as (prompt tokens, refused since), or None if it has none."""
+    size = path.stat().st_size
+    window = TAIL_BYTES
+    with path.open('rb') as fh:
+        while True:
+            start = max(0, size - window)
+            fh.seek(start)
+            refused = False
+            for line in reversed(fh.read(size - start).split(b'\n')):  # a line cut in half won't parse
+                entry = read_entry(line)
+                if entry is None:
+                    continue
+                tokens, error = entry
+                if error is not None:
+                    refused = refused or RESCUED_BY_COMPACTION in error
+                elif tokens > 0:
+                    return tokens, refused
+            if not start:
+                return None
+            window *= 8
+
+
+def read_entry(line):
+    """An assistant entry as (prompt tokens, error text if Claude Code wrote it), or None for the rest."""
+    if b'"assistant"' not in line:
+        return None
+    try:
+        entry = json.loads(line)
+        if entry.get('type') != 'assistant':
+            return None
+        message = entry['message']
+        if message.get('model') == '<synthetic>':
+            return 0, json.dumps(message.get('content')).lower()
+        usage = message['usage']
+        tokens = usage.get('input_tokens', 0) + usage.get('cache_read_input_tokens', 0) + usage.get('cache_creation_input_tokens', 0)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return tokens, None
+
+
+def decide(data):
+    if data.get('agent_id'):
+        return ALLOW  # a subagent's or a teammate's own context, not the one the hold keeps
+    marker = hold_path(data.get('session_id'))
+    if data.get('trigger') != 'auto' or marker is None or not marker.exists():
+        return ALLOW  # /compact is someone asking for it, and without a hold there's nothing to wait for
+    transcript = Path(data['transcript_path'])
+    if not hold_stands(marker, transcript):
+        marker.unlink(missing_ok=True)
+        return ALLOW
+    main = newest_turn(transcript)
+    if main is None or main[1]:
+        return ALLOW  # after this error, only compaction gets the session going again
+    return ALLOW if main[0] >= CEILING else BLOCK
+
+
+def hook():
+    try:
+        result = decide(json.load(sys.stdin))
+    except Exception as error:  # a broken gate must never hold a compaction
+        print(f'compact-hold: letting compaction run: {error}', file=sys.stderr)
+        return ALLOW
+    if result == BLOCK:
+        print('compact-hold: compaction waits: this session is held', file=sys.stderr)
+    return result
+
+
+def command(args):
+    words = [arg.strip().lower().lstrip('-') for arg in args]
+    if HELP_WORDS & set(words):
+        print(USAGE)
+        return 0
+    as_json = 'json' in words  # a program's form of the same answer (a mod that compacts sessions asks it first)
+    known = ON_WORDS | OFF_WORDS | {'status'}
+    actions = [word for word in words if word in known]
+    others = [arg.strip() for arg, word in zip(args, words) if word not in known | {'json'}]
+    if len(actions) > 1 or len(others) > 1:
+        print(USAGE, file=sys.stderr)
+        return 2
+    action = actions[0] if actions else 'status'
+    session_id = others[0] if others else os.environ.get('CLAUDE_CODE_SESSION_ID')
+    if not session_id:
+        print('compact-hold: no session: run it inside Claude Code, or name the session id', file=sys.stderr)
+        return 2
+    marker = hold_path(session_id)
+    if marker is None:
+        print(f'compact-hold: not a session id: {session_id!r}\n{USAGE}', file=sys.stderr)
+        return 2
+    if action in ON_WORDS:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        held, text = True, (f'held: session {session_id} compacts only at about {CEILING // 1000}K tokens or on /compact, '
+                            f'which end the hold (marker: {marker})')
+    elif action in OFF_WORDS:
+        marker.unlink(missing_ok=True)
+        held, text = False, f'not held: session {session_id} compacts at the soft limit'
+    else:
+        try:
+            held = hold_stands(marker, transcript_of(session_id))
+        except OSError as error:  # no answer is not "not held": the exit code says it didn't look
+            print(f'compact-hold: could not read session {session_id}: {error}', file=sys.stderr)
+            return 1
+        text = f'{"held" if held else "not held"}: session {session_id}'
+    print(json.dumps({'session': session_id.lower(), 'held': held}) if as_json else text)
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == 'hook':
+        return hook()
+    return command(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

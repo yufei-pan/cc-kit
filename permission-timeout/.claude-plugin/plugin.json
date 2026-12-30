@@ -1,0 +1,6 @@
+{
+  "name": "permission-timeout",
+  "description": "In auto mode and bypassPermissions, answer No to a permission prompt or question nobody has answered in 30 minutes, and at once to a background subagent's, so an interactive session goes on; in any other permission mode, do nothing",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}

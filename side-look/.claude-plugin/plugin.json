@@ -1,0 +1,7 @@
+{
+  "name": "side-look",
+  "description": "A side model reads the session now and then and sends its agent a note; the agent records what it did with it",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later",
+  "types": "./types/index.d.ts"
+}

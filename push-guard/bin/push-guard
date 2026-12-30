@@ -1,0 +1,155 @@
+#!/usr/bin/env -S python3 -I
+"""push-guard: ask before a git push that forces, deletes, mirrors or skips the pre-push hook, or a command with push
+in it that it can't read (refused when bash can't read it either); every other push runs.
+
+    push-guard hook    Claude Code's PreToolUse hook for Bash and Monitor (the plugin's hooks/hooks.json)
+
+shfmt (mvdan.cc/sh, 3.6 or newer; tested with 3.8.0) parses the command as bash does, and every simple command in its
+syntax tree is read, wherever it stands: after `;`, `&&` or `|`, in a loop, a function, a subshell or `$(...)`. In its
+words, quotes removed, the words behind a `push` are looked up in ASKS, whatever program stands before it (git, `$G`, a
+function that runs git); a `core.hooksPath=...` before that `push` asks too. The text a `sh -c` or `bash -c` runs is
+read the same way.
+
+A word is looked up as it is written: what a variable or a `$(...)` holds is not known, text that another shell runs is
+not read, and an odd spelling is not looked for (docs/limitations.md, push-guard). Another program's `push` with such a
+word (`git stash push -f`, `docker compose push -d`) asks: an over-ask, accepted.
+
+Its own failure asks, and hooks/hooks.json's line asks when push-guard can't run at all: a hook that fails lets the call
+through.
+"""
+import json
+import re
+import subprocess
+import sys
+import time
+
+SHFMT = ('shfmt', '-ln', 'bash', '--to-json')
+# All the shfmt runs of one command share this time: half the hook's 10 s timeout, because Claude Code ending the hook
+# lets the call through, while a run past this limit asks. Measured on the author's machine (2026-11-17), the slowest
+# parse of a real command with the word push took 856.2 ms (32 at a time at a load of 218; other runs: 490.8 ms at a
+# load of 355, 446.4 ms at 220, 257.6 ms at 70 to 150, 110 ms at 45).
+BUDGET_S = 5
+USAGE = """usage: push-guard hook
+  Claude Code's PreToolUse hook for Bash and Monitor: asks before a git push that forces, deletes, mirrors or skips
+  the pre-push hook (--no-verify, -c core.hooksPath) and on a command with push in it that it can't read (one that
+  bash can't read either is refused), and lets every other command through. It reads the hook's input on stdin."""
+
+# The words of a push that ask, and what the reason says of each. Short options may be bunched (`-uf`).
+ASKS = ((re.compile(r'-[46nquv]*f|--force(-with-lease)?(=|$)|\+.'), 'a force push'),  # git takes no lone `+`
+        # a lone `:` pushes what matches; `:!`, `:^` and `:(` leave paths out of a search
+        (re.compile(r'-[46nquv]*d|--(delete|prune)$|:[^!(^]'), 'a delete push'),
+        (re.compile(r'--mirror$'), 'a mirror push'),
+        (re.compile(r'--no-verify$'),
+         'a push that skips the pre-push hook, so a check there (a leak check, say) does not run'))
+HOOKS_PATH = ("core.hookspath is set, so the push's hooks are taken from elsewhere, and a check in its usual pre-push "
+              'hook (a leak check, say) may not run')
+# Backslashes that quote removal takes out, in plain text and (True) in double quotes (bash(1), QUOTING).
+ESCAPES = {False: re.compile(r'\\(.)', re.S), True: re.compile(r'\\([$`"\\\n])')}
+
+
+class Unparsed(Exception):
+    """shfmt found an error in the text."""
+
+
+class Broken(Exception):
+    """A command that mentions push and that bash can't read either: refused, as only its author can mend it."""
+
+
+def run(argv, text, deadline):
+    return subprocess.run(argv, input=text.encode(), capture_output=True, timeout=max(deadline - time.monotonic(), 0.001))
+
+
+def word_text(parts, src, quoted=False):
+    """The text of a word's parts with the quotes removed; an expansion stands there as it is written (`$b`)."""
+    text = ''
+    for part in parts or ():
+        if part['Type'] == 'Lit':
+            text += ESCAPES[quoted].sub(lambda m: m[1].strip('\n'), part.get('Value', ''))
+        elif part['Type'] == 'SglQuoted':
+            text += part.get('Value', '')
+        elif part['Type'] == 'DblQuoted':
+            text += word_text(part.get('Parts'), src, True)
+        else:
+            text += src[part['Pos']['Offset']:part['End']['Offset']].decode(errors='replace')
+    return text
+
+
+def check_call(words, deadline):
+    """The reasons to ask about one simple command: the words behind a `push` in it, and the text each `sh -c` runs."""
+    reasons = []
+    for k, word in enumerate(words):
+        rest = words[k + 1:]
+        if word == 'push':
+            reasons += [HOOKS_PATH for w in words[:k] if w.partition('=')[0].lower() == 'core.hookspath']
+            reasons += [f'{w}: {said}' for w in rest for form, said in ASKS if form.match(w)]
+        elif word.rsplit('/', 1)[-1] in ('sh', 'bash'):
+            after = iter(rest)
+            seen = any(re.fullmatch('-[a-zA-Z]*c[a-zA-Z]*', option) for option in after)
+            text = next((value for value in after if seen and not value.startswith('-')), '')
+            try:
+                reasons += read(text, deadline)
+            except Unparsed as e:
+                reasons.append(f'could not read the text it runs ({e})')
+    return reasons
+
+
+def read(text, deadline):
+    """The reasons to ask about a text of commands."""
+    if 'push' not in text:
+        return []
+    done = run(SHFMT, text, deadline)
+    if done.returncode:
+        raise Unparsed(done.stderr.decode(errors='replace').strip().partition('\n')[0])
+    reasons, nodes, src = [], [json.loads(done.stdout)], text.encode()
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, dict):
+            if node.get('Type') == 'CallExpr':
+                reasons += check_call([word_text(word.get('Parts'), src) for word in node.get('Args') or ()], deadline)
+            node = list(node.values())
+        if isinstance(node, list):
+            nodes += reversed(node)
+    return reasons
+
+
+def check(command):
+    """The reasons to ask about a call's command: none when every git push in it is plain, or it has none."""
+    deadline = time.monotonic() + BUDGET_S
+    try:
+        return read(command, deadline)
+    except Unparsed as e:
+        if run(('bash', '-n'), command, deadline).returncode > 0:  # `bash -n` reads it and runs none of it
+            raise Broken(f"could not read the command ({e}), and bash can't read this command either: write it so that "
+                         'bash can read it (often a quote)') from None
+        return [f'could not read the command ({e})']
+
+
+def hook(stdin, stdout):
+    decision, end = 'ask', ('. A git push that forces, deletes, mirrors or skips the pre-push hook (--no-verify, -c '
+                            "core.hooksPath), or one push-guard can't read, waits for your OK.")
+    try:
+        data = json.loads(stdin.read())
+        given = data['tool_input']
+        # a monitor of a WebSocket has no command
+        reasons = check(given.get('command', '') if data.get('tool_name') == 'Monitor' else given['command'])
+    except Broken as e:
+        decision, reasons, end = 'deny', [str(e)], '.'
+    except Exception as e:  # push-guard's own failure (no shfmt, a stalled one, an input it doesn't know): ask
+        reasons = [f'push-guard failed reading it ({type(e).__name__}: {e})']
+    if reasons:
+        said = {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': decision,
+                                       'permissionDecisionReason': f'push-guard: {"; ".join(dict.fromkeys(reasons))}{end}'}}
+        stdout.write(json.dumps(said) + '\n')
+        stdout.flush()
+    return 0
+
+
+def main(argv):
+    if argv[1:] == ['hook']:
+        return hook(sys.stdin.buffer, sys.stdout)
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

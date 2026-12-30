@@ -1,0 +1,18 @@
+{
+  "name": "ask-hold",
+  "description": "Hold Claude Code's questions in the hours you sleep, once nobody has typed or answered for 20 minutes, so sessions keep working",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later",
+  "userConfig": {
+    "hours": {
+      "type": "string",
+      "title": "Hold hours",
+      "description": "The hours questions are held in, by the clock and time zone of the machine Claude Code runs on, as HH-HH: 00-07 holds from 00:00 to 06:59, and 22-06 holds across midnight. Empty: nothing is held."
+    },
+    "answers_db": {
+      "type": "string",
+      "title": "Answers store",
+      "description": "The absolute path (or one that starts with ~) of a SQLite store that another tool writes when you answer its agent's question there (a web page, a phone push), read in housekeepd's schema: its history.sqlite is the one such store today. Opened read-only, so such an answer counts as someone awake. Empty: not read."
+    }
+  }
+}

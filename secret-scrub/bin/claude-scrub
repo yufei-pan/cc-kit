@@ -1,0 +1,6 @@
+#!/usr/bin/python3 -IS
+# Launcher: importing claude_scrub (next to this file) lets Python keep its compiled bytecode between runs.
+import os, sys
+sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+import claude_scrub
+sys.exit(claude_scrub.run())

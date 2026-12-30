@@ -1,0 +1,6 @@
+{
+  "name": "tell",
+  "description": "The tell command: a message to another agent session on this machine by its name, Claude Code's or pi's; with the set-up of a session that supervises the others from pi",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}

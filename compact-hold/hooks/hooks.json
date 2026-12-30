@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "PreCompact": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/compact-hold hook", "timeout": 30}]}
+    ]
+  }
+}

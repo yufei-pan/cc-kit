@@ -1,0 +1,10 @@
+[Unit]
+Description=Run claude-scrub once an hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

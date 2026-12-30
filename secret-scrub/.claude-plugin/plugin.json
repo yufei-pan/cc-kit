@@ -1,0 +1,6 @@
+{
+  "name": "secret-scrub",
+  "description": "Mask access tokens and passwords: in tool results, your ! output and files named with @ before the model sees them, and, once an hour, in the sessions that Claude Code, opencode and pi store; claude-scrub check says whether a file holds one",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}

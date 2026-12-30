@@ -1,0 +1,282 @@
+#!/usr/bin/env -S python3 -I
+"""agent-handover: a stopped subagent's task and work in one file, for a fresh agent to do only what is left.
+
+    agent-handover AGENT [OUT.md]    AGENT: an agent's id (the <task-id> of its notice), the description of its Agent
+                                     call (this session's newest with it; case and spacing don't matter), or the path
+                                     of its transcript, with a slash in it (./FILE) and no agent's description
+
+It prints the file's path on its first line, then which agent that is and how it ended, and whether something was left
+out. Without OUT.md the file goes beside the agent's transcript, as agent-<id>.handover.md.
+
+Exit 0: the whole file is written, however the agent ended. Exit 1: no file is written, and stderr says why.
+"""
+import glob
+import json
+import os
+import re
+import sys
+import tempfile
+
+# How much of a command, a result or a notice is shown, in characters. On the author's machine (2026-12-22) half the agents
+# then give a file of 73,000 characters or less, 99 in 100 at most 300,000 (under 100,000 tokens), and the largest 931,000.
+# At 1,800, three times as many are over 320,000.
+CUT = 1000
+SYNTHETIC = '<synthetic>'  # the model on the error replies Claude Code writes itself
+CLOSING = '\n\nIf you need specific details from before compaction'  # where Claude Code's own words end a summary
+
+
+def parse(raw):
+    """A line's object, or {} when it holds none (a last line cut short, say)."""
+    try:
+        row = json.loads(raw)
+    except ValueError:
+        return {}
+    return row if isinstance(row, dict) else {}
+
+
+def part(row, key):
+    return row[key] if isinstance(row.get(key), dict) else {}
+
+
+def blocks(content):
+    if isinstance(content, str):
+        return [{'type': 'text', 'text': content}]
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def text_of(content):
+    """The text of a message or a result, with [image] and the like for what is not text."""
+    return '\n'.join(b['text'] if isinstance(b.get('text'), str) else f'[{b.get("type")}]' for b in blocks(content))
+
+
+def words(text):
+    return ' '.join(str(text or '').split())
+
+
+def count(n, thing):
+    return f'{n:,} {thing}' + ('' if n == 1 else 's')
+
+
+def fenced(text, where=None):
+    """The text in a fence no line of it can close; with `where`, only its start, and where the rest is."""
+    rest = ''
+    if where and len(text) > CUT:
+        rest = f'\n[{count(len(text) - CUT, "more character")} {where}]'
+        text = text[:CUT]
+    bar = '`' * max(3, 1 + max(map(len, re.findall('`+', text)), default=0))
+    return f'{bar}\n{text}\n{bar}{rest}'
+
+
+def stopped(row):
+    """How this message, the agent's last, says it was stopped; None when it says no such thing."""
+    message = part(row, 'message')
+    said = text_of(message.get('content'))
+    if row.get('isApiErrorMessage'):
+        return 'was stopped by the safety classifier' if message.get('stop_reason') == 'refusal' else f'was stopped by an error that reads "{words(said)}"'
+    # Claude Code's line for an agent ended by hand or by TaskStop
+    return 'was interrupted' if row.get('type') == 'user' and said.startswith('[Request interrupted by user') else None
+
+
+def meta(path):
+    """What Claude Code keeps beside a transcript: its Agent call's description, and whether it is a fork."""
+    try:
+        with open(path.removesuffix('.jsonl') + '.meta.json', 'rb') as fh:
+            return parse(fh.read())
+    except OSError:
+        return {}
+
+
+def agent_id(path):
+    return os.path.basename(path).removesuffix('.jsonl').removeprefix('agent-')
+
+
+def step(path):
+    """Where a link leads, one step; the path itself when it is none."""
+    return os.path.join(os.path.dirname(path), os.readlink(path)) if os.path.islink(path) else path
+
+
+def transcripts(session, agent):
+    """The agent transcripts whose session's and agent's ids match these patterns, the oldest first. An agent has one
+    for each session it ran in (a /clear starts another). One that lies on another disk, with a link in its place, keeps
+    the link's path: its meta file is there. A link to another transcript here adds nothing (Claude Code makes such), and
+    one that leads nowhere is passed over."""
+    config = os.path.abspath(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'))
+    pattern = os.path.join(glob.escape(config), 'projects', '*', session, 'subagents', '**', f'agent-{agent}.jsonl')
+    found = {p for p in glob.glob(pattern, recursive=True) if os.path.exists(p)}
+    # By a link's own time, the transcript's: a tool that masks the moved file gives that one a new time
+    return sorted((p for p in found if not os.path.islink(p) or step(p) not in found), key=lambda p: os.lstat(p).st_mtime)
+
+
+def find(agent):
+    """The transcripts of the agent meant, the oldest first, and the ids of other agents with its description."""
+    found, others = transcripts('*', glob.escape(agent)), []  # any session's: an id outlives a /clear
+    session = os.environ.get('CLAUDE_CODE_SESSION_ID')
+    if not found and session:
+        named = [agent_id(p) for p in transcripts(glob.escape(session), '*') if words(meta(p).get('description')).casefold() == words(agent).casefold()]
+        if named:
+            newest, *others = dict.fromkeys(reversed(named))
+            found = transcripts('*', glob.escape(newest))
+    # A file comes last, and only by a name with a slash: a cloned repository can hold one named like a description.
+    if not found and os.sep in agent and os.path.isfile(agent):
+        path = os.path.abspath(agent)
+        if not path.endswith('.jsonl'):  # a notice's <output-file>, a link to the transcript
+            path = step(path)
+        found = transcripts('*', glob.escape(agent_id(path)))
+        return found if os.path.realpath(path) in map(os.path.realpath, found) else [path], []  # a copy kept elsewhere is read by itself
+    if not found:
+        sys.exit(f'agent-handover: no agent has the id {agent}, and none of this session has that description; '
+                 'name the agent by its id, its description or its transcript (./FILE)')
+    return found, others
+
+
+def handover(paths):
+    """The file's text, and the lines about it for whoever ran the command."""
+    rows = []
+    for path in paths:
+        with open(path, 'rb') as fh:
+            rows += [row for row in map(parse, fh) if row.get('type') not in ('api-request-blob', 'api-request-shape')]
+    unread = rows.count({})
+    rows = list({row.get('uuid') or id(row): row for row in rows}.values())  # /branch copies a transcript: a line in both counts once
+    info = meta(paths[-1])
+    if info.get('isFork'):  # its transcript begins with a copy of its parent's: its own part starts at the result of the call that started it
+        rows = rows[next((i for i, row in enumerate(rows) if any(b.get('tool_use_id') == info.get('toolUseId') for b in blocks(part(row, 'message').get('content')))), 0):]
+    # The whole of a refused answer is left out, its text and calls that reached the transcript too.
+    withheld = {row['refusedMessageId'] for row in rows if row.get('refusedMessageId')}
+    withheld |= {part(row, 'message').get('id') for row in rows if part(row, 'message').get('stop_reason') == 'refusal'}
+    failed = {b.get('tool_use_id') for row in rows for b in blocks(part(row, 'message').get('content')) if b.get('is_error')}
+    task = own = asked = cwd = None  # own: the first model it asked for; asked: the last
+    last = {}  # its last message
+    work = []  # (line's id, text, id of the call whose result follows, whether it stays through a compaction)
+    results, reports, gone, left_out, kept, calls = {}, set(), set(), set(), [], 0
+    for row in rows:
+        kind, said = row.get('type'), part(row, 'message')
+        content, uuid = blocks(said.get('content')), row.get('uuid')
+        cwd = row.get('cwd') or cwd
+        # The model asked for, which a gateway may not name in the answer; an older transcript names only the answer's.
+        model = said.get('model') != SYNTHETIC and (row.get('requestedModel') or part(row, 'params').get('model') or said.get('model'))
+        if model:
+            own, asked = own or model, model
+        if kind in ('user', 'assistant'):
+            last = row
+
+        if kind == 'assistant':
+            if said.get('model') == SYNTHETIC:
+                continue
+            used = [b for b in content if b.get('type') == 'tool_use']
+            theirs = model != own and model
+            if theirs or said.get('id') in withheld:
+                what = f'what {theirs} wrote after a switch' if theirs else 'what the classifier withheld'
+                line = f'Left out here: {what}. A tool call in it may have run and changed files.'
+                left_out.add(theirs or '')
+                gone.update(b.get('id') for b in used)
+                if not work or work[-1][1] != line:
+                    work.append((uuid, line, None, True))
+                continue
+            for b in content:
+                given, call = part(b, 'input'), b.get('id')
+                if b.get('type') == 'text' and text_of([b]).strip():
+                    work.append((uuid, f'It said:\n{fenced(text_of([b]))}', None, False))
+                elif b in used and b.get('name') == 'SubagentHandback' and call not in failed:
+                    reports.add(call)
+                    work.append((uuid, f'It handed back this report:\n{fenced(str(given.get("message")))}', None, False))
+                elif b in used:
+                    calls += 1
+                    title = f'{calls}. {b.get("name")}'
+                    if given.get('description'):
+                        title += f' ({words(given["description"])})'
+                    ran = str(given.get('command') or json.dumps(given, ensure_ascii=False))
+                    work.append((uuid, f'{title}:\n{fenced(ran, f"in the transcript, under {call}")}', call, False))
+        elif kind == 'user' and task is None:
+            task = text_of([b for b in content if b.get('type') != 'tool_result'])  # a fork's first line also holds one
+        elif row.get('subtype') == 'compact_boundary':
+            kept = part(part(row, 'compactMetadata'), 'preservedMessages').get('allUuids') or []
+        elif row.get('isCompactSummary'):
+            if asked != own:
+                continue  # another model wrote it
+            # The agent went on from this summary and the lines kept word for word; so does the next one, which also
+            # gets every message to the agent and every mark of what was left out.
+            below = [step for step in work if step[0] in kept]
+            summary = ('Its context was compacted here. Its own summary of the work up to this point '
+                       f'({count(calls - sum(bool(step[2]) for step in below), "tool call")} not listed below, whole in the transcript only):\n'
+                       + fenced(text_of(said.get('content')).rsplit(CLOSING, 1)[0]))
+            work = [step for step in work if step[3] and step[0] not in kept] + [(None, summary, None, False)] + below
+        elif kind in ('user', 'attachment'):
+            for b in content:
+                if b.get('type') == 'tool_result':
+                    results[b.get('tool_use_id')] = f'Result{" (an error)" if b.get("is_error") else ""}:\n' + fenced(
+                        text_of(b.get('content')), f'in the transcript, under {b.get("tool_use_id")}')
+            queued = part(row, 'attachment')
+            sender = (part(queued, 'origin') or part(row, 'origin')).get('kind')
+            text = text_of(queued.get('prompt') or [b for b in content if b.get('type') != 'tool_result'])
+            if sender == 'task-notification':  # what became of its work in the background
+                if not any(str(call) in text for call in gone):
+                    note = text[max(0, text.find('<task-notification>')):]
+                    work.append((uuid, f'It was told:\n{fenced(note, "in the transcript")}', None, False))
+            elif text and (sender not in (None, 'unclassified') or kind == 'user' and not row.get('isMeta')):
+                # what is left are Claude Code's own reminders
+                work.append((uuid, f'A message came to it ({sender or "sender not given"}):\n{fenced(text)}', None, True))
+
+    if not task:
+        sys.exit(f"agent-handover: no task in {paths[0]}: not an agent's transcript, or its first line is not written yet")
+    message = part(last, 'message')
+    ended = f'was switched to {asked}, whose part is left out' if asked != own else stopped(last) or (
+        'ended its turn' if message.get('stop_reason') == 'end_turn' else
+        'handed back its report' if any(b.get('tool_use_id') in reports for b in blocks(message.get('content'))) else
+        'has no end in its transcript: it was killed, its session ended, or it still runs')
+    others = ', '.join(sorted(filter(None, left_out)))
+    todo = f'Do what is left of the task, and do again the part {others} wrote, which is left out' if others else 'Do only what is left of the task'
+    steps = [text + ('\n' + results.get(call, 'No result came back: it may have run in part or in full.') if call else '') for _, text, call, _ in work]
+    unread = f'{count(unread, "line")} of the transcript could not be read.' if unread else ''
+    bullets = '\n'.join(filter(None, [
+        cwd and f'- It worked in {words(cwd)}.',
+        '- What it changed is still there: look before you redo a step or build on it.',
+        f'- Of a command, a result or a notice over {CUT:,} characters only the start is shown. Where you need the rest, search\n'
+        "  the transcript for the id given there. Don't read the transcript through: it also holds what was left out here.",
+        f'- The transcript: {" and then ".join(paths)}',
+        info.get('isFork') and '- It was a fork of its parent, whose conversation it had and this file does not.',
+        unread and f'- {unread}']))
+    about = [f'Agent {agent_id(paths[-1])} ({", ".join(filter(None, [words(info.get("description")), own]))}) {ended}. {count(calls, "tool call")}.',
+             left_out and 'Part of its work is left out; the file marks where.', unread]
+    return f'''# A stopped agent's work, for the agent that takes over
+
+An agent was given the task below. It {ended}. {todo}; its work so far follows it, in order.
+
+{bullets}
+
+## Its task, unchanged
+
+{fenced(task)}
+
+## Its work ({count(calls, "tool call")})
+
+''' + ('\n\n'.join(steps) or 'None: it was stopped before its first answer.') + '\n', about
+
+
+def main(argv):
+    if argv[:1] in (['-h'], ['--help']):
+        print(__doc__.strip())
+        return
+    if len(argv) not in (1, 2) or not argv[0].strip() or argv[0].startswith('-'):
+        sys.exit('usage: agent-handover AGENT [OUT.md]   (a description goes in quotes; see agent-handover --help)')
+    paths, others = find(argv[0])
+    text, about = handover(paths)
+    out = os.path.abspath(argv[1]) if len(argv) == 2 else paths[-1].removesuffix('.jsonl') + '.handover.md'
+    # Whole or not at all: under another name first. mkstemp's file is the user's alone, as the transcript is.
+    fd, new = tempfile.mkstemp(prefix='.agent-handover-', dir=os.path.dirname(out))
+    try:
+        with open(fd, 'w', encoding='utf-8', errors='replace') as fh:
+            fh.write(text)
+        os.replace(new, out)
+    except BaseException:
+        os.unlink(new)
+        raise
+    if others:
+        about.append(f'The newest with that description; the others: {", ".join(others)}')
+    print('\n'.join(filter(None, [out, *about])))
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except OSError as error:
+        sys.exit(f'agent-handover: {error}')

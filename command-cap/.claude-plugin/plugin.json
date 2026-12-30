@@ -1,0 +1,6 @@
+{
+  "name": "command-cap",
+  "description": "Give each command a session runs its own memory cap, so a runaway ends alone and the sessions go on",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}

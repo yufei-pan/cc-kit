@@ -1,0 +1,478 @@
+#!/usr/bin/env -S python3 -I
+"""ask-hold: hold Claude Code's questions in the hours the operator sleeps, so sessions keep working.
+
+    ask-hold         say whether a question would be held right now, and why
+    ask-hold hook    Claude Code's PreToolUse hook for AskUserQuestion (the plugin's hooks/hooks.json)
+
+Its options are the plugin's `userConfig` fields, which Claude Code gives the hook as CLAUDE_PLUGIN_OPTION_<KEY>:
+`hours`, the local hours questions are held in, as HH-HH (unset: nothing is held), and `answers_db`, the path of the
+answers store (unset: not read). README.md has the forms they read in. ASK_HOLD_NOW (seconds since the epoch) replaces
+the clock, for tests. What it knows of Claude Code's files is mostly not documented (last probed on 2.1.355): check it
+after an update.
+
+A question is held when both are true:
+  - the local time, the clock and zone of the machine this runs on, is inside the hours;
+  - for 20 minutes no person has written a prompt in any Claude Code session of this config folder, at the terminal or
+    from elsewhere (the Claude app, or a phone through Remote Control), or answered a question or permission prompt
+    there (how a person is told from a program is below; with the `answers_db` option set, an answer recorded in the
+    answers store counts too: today on housekeepd's page or by its push).
+
+The clock alone can't tell who is still up: someone still awake after the hours begin would have their questions hidden.
+Writing a prompt or answering ends the hold at once (a prompt written while the agent works: once the session takes it;
+a Yes to a permission prompt: once its call has ended), and so does the end of the hours.
+
+The last prompt typed at the terminal is the mtime of <config dir>/history.jsonl. Claude Code appends a line to it for a
+prompt or a command typed there in an interactive session, or given on its command line, and for nothing else; a prompt
+typed while the agent works gets its line when the session takes it. When that file can't be read, the clock and the
+rest decide. The transcripts and the store are read only when the clock and that file would hold a question (the bare
+command also reads a store that is set at any hour, to say when it can't be read).
+
+A prompt a person wrote has a line in its session's transcript, written when the session takes it, whose own `origin` is
+of the kind `human`; for one the agent takes inside its turn, that `origin` is in the line's `attachment`, and the line
+is stamped when the prompt was sent. A built-in command sent from elsewhere leaves no such line, and a message through a
+channel plugin is of another kind: neither counts. What a program sends (a `claude -p` run, an SDK host, another
+session, a schedule, a notice, a plugin) has another kind or no `origin`, whatever the entrypoint, unless an SDK host
+says that a person wrote it: then it is believed. The line's `turnOrigin` is no such mark: Claude Code also writes it on
+its own messages in a turn that a person began.
+
+An answer is on the tool result's line: an answered question or a Yes carries a top-level `permissionDecision` whose
+`source` starts with `user`; a No or an Esc carries no decision, but a `toolDenialKind` of `user-rejected` (up to
+2.1.326 it also carried a `user_reject` decision, which counts). What a hook, a rule or auto mode decides has another
+source or kind. Two things are known to look like a person and are not (not documented; check them after an update): an
+answer a program gives under its own entrypoint (HEADLESS), and that denial with `interruptedByShutdown` true, a call a
+shutdown cut off. Mistakes fall on the side of a question shown, as if ask-hold were not installed: an
+entrypoint that is new, missing or not a string counts. A program's entrypoint alone doesn't say that a program answers:
+a setting in the environment can give an interactive session one of them. So an answer there counts when its line has a
+top-level `session_id`, as in an interactive terminal session, where a person answers, and not in a `claude -p` run.
+
+The sessions' own transcripts, <config dir>/projects/*/*.jsonl, are read, and not their subagents': those are nearly all
+of what was written lately, and reading them took the hook up to its timeout on a loaded machine. So an answer to a
+subagent's prompt or question is not seen (README.md, "What it can't do").
+
+The transcripts written to in the last 20 minutes are each read back from the end, up to a person's prompt or answer of
+those 20 minutes, or the first line with a decision or a `user-rejected` denial that is older than them. No other old
+line ends the read: those two kinds are in time order but for gaps of seconds (so a question asked just under 20 minutes
+after an answer can be held up to 10 s early), while a prompt the agent takes inside its turn is stamped when it was
+sent and written later, so an old one can stand after a newer answer.
+
+The answers store is read in housekeepd's schema only: answers on its page or by its push count, those of its `hk`
+command, which any agent with the CLI token can run, don't. A transcript or a store that can't be read counts as one
+with nobody in it; a store that is set and can't be read is also said, by the bare command and by the hook's
+systemMessage.
+
+The bare command gets no options from Claude Code, which exports them to hook processes only: it asks `claude plugin`
+for the saved ones and whether the plugin is on, and exits 1 when it can't tell. A plugin listed with errors is taken to
+be one whose hook did not load. A running session keeps the options it started with until `/reload-plugins` in it, or a
+restart (not probed), so the command and that session can disagree; the command says so. A hook that fails lets the
+question through.
+"""
+from datetime import datetime
+import glob
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+HOURS_OPTION = 'CLAUDE_PLUGIN_OPTION_HOURS'  # the `hours` option, as Claude Code gives it to the hook (unset: absent)
+STORE_OPTION = 'CLAUDE_PLUGIN_OPTION_ANSWERS_DB'  # the `answers_db` option, likewise
+PLUGIN_ID = 'ask-hold@skills-dir'  # its id as a plugin folder under <config dir>/skills/, the kit's install form
+# `HH-HH`, each hour with an optional `:00` or `00`, and a dash (`-`, an en or em dash, a minus sign) or `to` between:
+# `00-07`, `0-7`, `00:00-07:00`, `22–06`, `2200-0600`, `22 to 6`.
+HOURS = re.compile(r'\s*([0-9]{1,2})(?::?00)?\s*(?:[-–—−]|to)\s*([0-9]{1,2})(?::?00)?\s*', re.IGNORECASE)
+# 20 minutes: long enough that someone still at the keyboard, pausing between prompts, is not taken for asleep, and
+# short enough that few questions are left on screen after the last prompt (measured on the author's machine: the pauses
+# between prompts after the hours began, and the nights). A question left on screen is closed by permission-timeout 30
+# minutes after it was asked, in auto mode and bypassPermissions and an interactive main session started in a terminal
+# (probed on 2.1.333; the Claude app's sessions were not probed; a `claude --bg` session is not one); in any other mode
+# it stays open.
+IDLE_MINUTES = 20
+# The entrypoints a program drives (the SDKs, `claude mcp serve`, the GitHub action, and the scheduled remote
+# runs; as of 2.1.336, not documented: check the list after an update); an answer in a session of any other entrypoint
+# counts, and one in a session of these only where its line shows a person (`mark`): a setting in the environment can
+# give an interactive session one of these entrypoints.
+HEADLESS = ('sdk-cli', 'sdk-ts', 'sdk-py', 'mcp', 'bench', 'claude-code-github-action', 'remote_trigger',
+            'remote_cowork_trigger')
+# Bytes read at a time from a transcript's end: only the number of reads depends on it, any size gives the same
+# answer (the tests run 7 bytes to 1 MiB). 1 MiB: with up to 6 reads the whole back-read of a transcript took 4.4 ms at
+# p99 and 6.0 ms at most (the author's machine, 2026-11-26).
+CHUNK = 1 << 20
+# A reader of a WAL-mode store waits on nothing but a rare recovery; 1 s keeps the hook far below its 10 s timeout.
+STORE_WAIT_S = 1
+# The wait for each of the bare command's two calls to `claude`: `claude plugin configure ... --json` answered in
+# 0.27 s, `claude plugin list --json` in 0.19 to 0.24 s (the author's machine, 2026-12-04, 2.1.336); 10 s only stops a
+# hang.
+CLAUDE_TIMEOUT_S = 10
+# a transcript line is parsed only when it holds one of these: a decision, or a `user-rejected` denial (every one, a
+# person's No or Esc and also a program's or a shutdown's, which `mark` then doesn't count)
+DECISION, DENIAL = b'"permissionDecision"', b'"user-rejected"'
+# or, for a prompt a person wrote, the word as a value of its own (inside a text the quotes around it are escaped)
+HUMAN = b'"human"'
+USAGE = """usage: ask-hold [status]
+  Says whether Claude Code's questions are held right now, and why. They are held in the hours set in the plugin's
+  `hours` option once no person, as opposed to a program, has written a prompt in any session of this config folder (at
+  the terminal, in the Claude app, from a phone through Remote Control; not through a channel plugin) or answered a
+  question or permission prompt there (or, with the `answers_db` option set, one recorded in the answers store: today
+  housekeepd's page or a push) for 20 minutes; writing a prompt or answering a question or permission prompt ends the
+  hold (not one inside a subagent; a prompt written while the agent works: once the session takes it; a Yes: once its
+  call has ended). With no hours set, the plugin turned off, or its hook not loaded, nothing is held. It reads the saved
+  settings, as `claude plugin configure ask-hold@skills-dir --json` and `claude plugin list --json` show them; a session
+  keeps the ones it started with until /reload-plugins in it, or a restart (a restart not probed).
+  ask-hold hook is the plugin's PreToolUse hook for AskUserQuestion (hooks/hooks.json)."""
+# The status's second line: what the saved settings (the options, the plugin turned on or off) are to a session that is
+# running (probed on 2.1.336: a changed option, and the plugin turned off from a shell, reached a running session's hook
+# only after /reload-plugins in it; a restart not probed).
+SAVED_NOTE = ('(from the saved settings: a session that was running when they changed keeps its old ones until '
+              '/reload-plugins in it, or a restart; a restart not probed)')
+# Its second line when ask-hold's hook did not load: what a new session gets; one started before the folder changed may
+# still run the hook it loaded (a changed hooks.json reaches a running session only at /reload-plugins).
+LOAD_NOTE = ("(as Claude Code reads the plugin's folder now: a session started before it changed may still run the "
+             'hook it loaded, until /reload-plugins in it, or a restart; a restart not probed)')
+
+
+def instead(window):
+    """What a held question's agent is told to do instead."""
+    return (
+        f"Questions are held from {window} until someone writes a prompt or answers a question or permission prompt "
+        "again (not one inside a subagent), so don't wait for an answer, and don't call AskUserQuestion again in this "
+        "turn unless a message from the user reaches you in it: then they are there, and you can ask. Keep working: "
+        "where the result can be "
+        "undone, take the most likely reading and say which you took in your final message; where it "
+        "can't be undone, leave that step and do everything that doesn't depend on it. A question reserved for a "
+        "person (a known limitation, dropped scope, a go-live, a push) is never guessed: write it down and leave that "
+        "step. If you keep a progress file and can write it without a permission prompt, write the held questions into "
+        "it; either way, end your final message with them, each with its choices and your recommendation first."
+    )
+
+
+def config_dir():
+    return Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+
+
+def window_of(text):
+    """(start, end) hours from the `hours` option's text, or None when it is unset or blank; ValueError when it doesn't
+    read as HH-HH with a start of 0-23, an end of 0-24, and an end that differs from the start."""
+    if text is None or not text.strip():
+        return None
+    found = HOURS.fullmatch(text)
+    if found is None:
+        raise ValueError(text)
+    start, end = int(found[1]), int(found[2])
+    if start > 23 or end > 24 or start == end:
+        raise ValueError(text)
+    return start, end
+
+
+def shown(window):
+    return f'{window[0]:02d}:00-{window[1]:02d}:00'
+
+
+def ask_claude(*args):
+    """What `claude plugin <args> --json` printed, as JSON. OSError when it can't be asked or doesn't answer."""
+    command = f'`claude plugin {args[0]}`'
+    try:
+        done = subprocess.run(['claude', 'plugin', *args, '--json'], capture_output=True, text=True,
+                              timeout=CLAUDE_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise OSError(f'{command} did not run: {error}') from None
+    if done.returncode:
+        said = (done.stderr or done.stdout).strip().splitlines()
+        raise OSError(said[0] if said else f'{command} exited {done.returncode}')
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        raise OSError(f'{command} gave an answer this cannot read') from None
+
+
+def saved_options():
+    """(hours, store) as saved in Claude Code's plugin options, asked of Claude Code itself; None for one that is unset.
+    OSError when it can't be asked or doesn't answer."""
+    answer = ask_claude('configure', PLUGIN_ID)
+    try:
+        inputs = answer['inputs']
+        hours, store = inputs.get('hours'), inputs.get('answers_db')
+    except (KeyError, TypeError, AttributeError):
+        raise OSError('`claude plugin configure` gave an answer this cannot read') from None
+    return (hours if isinstance(hours, str) and hours else None,
+            store if isinstance(store, str) and store else None)
+
+
+def listed():
+    """How `claude plugin list --json` lists the plugin: (True or False, None) for an entry without errors, turned on or
+    off (its `enabled`, which follows settings.json's `enabledPlugins`), or (None, its first error on one line, '' for
+    one with no text) for an entry with errors: ask-hold's hook did not load, whatever its `enabled` says (see above).
+    OSError when it can't be asked, doesn't answer, doesn't list the plugin exactly once, or gives an entry without
+    errors no on-or-off state."""
+    answer = ask_claude('list')
+    if not isinstance(answer, list) or not all(isinstance(entry, dict) for entry in answer):
+        raise OSError('`claude plugin list` gave an answer this cannot read')
+    entries = [entry for entry in answer if entry.get('id') == PLUGIN_ID]
+    if not entries:
+        raise OSError(f'`claude plugin list` does not list {PLUGIN_ID}')
+    if len(entries) > 1:
+        raise OSError(f'`claude plugin list` lists {PLUGIN_ID} {len(entries)} times')
+    [entry] = entries
+    errors = entry.get('errors')
+    if errors:
+        first = errors[0] if isinstance(errors, list) else errors
+        return None, ' '.join(str(first).split())  # one line, as the verdict is
+    enabled = entry.get('enabled')
+    if not isinstance(enabled, bool):
+        raise OSError(f'`claude plugin list` gives no on-or-off state for {PLUGIN_ID}')
+    return enabled, None
+
+
+def last_prompt():
+    """When a prompt was last typed at the terminal in any session, or None when that can't be read."""
+    try:
+        return (config_dir() / 'history.jsonl').stat().st_mtime
+    except OSError:
+        return None
+
+
+def mark(raw):
+    """(time, by a person) of one transcript line, given as bytes: only a line that carries a top-level
+    `permissionDecision`, or none and a top-level `toolDenialKind` of `user-rejected`, has a time here (the other
+    lines' times are not in order: see above). It is by a person when it is an answer to a question or
+    permission prompt, in a session that is not headless (an entrypoint that is missing or not a string included) or on a
+    line that shows it is interactive (a top-level `session_id`): a decision whose source starts with `user`, or such a
+    denial not written for a shutdown (`interruptedByShutdown` not true). (None, False) for any other line and for one
+    that can't be read."""
+    if DECISION not in raw and DENIAL not in raw:
+        return None, False
+    try:
+        entry = json.loads(raw)
+        when = datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp()
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None, False
+    decision = entry.get('permissionDecision')
+    if isinstance(decision, dict):
+        source = decision.get('source')
+        by_person = isinstance(source, str) and source.startswith('user')
+    elif entry.get('toolDenialKind') == 'user-rejected':
+        by_person = entry.get('interruptedByShutdown') is not True  # a shutdown cut it off: no person did
+    else:
+        return None, False
+    return when, by_person and (entry.get('entrypoint') not in HEADLESS or 'session_id' in entry)
+
+
+def written_at(raw):
+    """When a person wrote the prompt on this transcript line, given as bytes: its time, when the message's own `origin`
+    says `human`, at the top of a prompt's line or in the `attachment` of one the agent takes inside its turn. None for
+    any other line and for one that can't be read."""
+    if HUMAN not in raw:
+        return None
+    try:
+        entry = json.loads(raw)
+        if (entry.get('origin') or entry['attachment']['origin'])['kind'] != 'human':
+            return None
+        return datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp()
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def seen_in(path, since, chunk=CHUNK):
+    """When a person wrote a prompt or answered in one transcript at or after `since`: the last such line's time, read
+    back from its end `chunk` bytes at a time and stopped at the first line with a time (a decision or a denial: see
+    `mark`) older than `since`; None when there is none. An older prompt doesn't stop it: one sent while a dialog was
+    open is stamped before the answer and written after it."""
+    with open(path, 'rb') as f:
+        end = f.seek(0, os.SEEK_END)
+        rest = b''
+        while end > 0:
+            start = max(0, end - chunk)
+            f.seek(start)
+            lines = (f.read(end - start) + rest).split(b'\n')
+            rest = lines.pop(0) if start > 0 else b''  # the start of a line that began in the chunk before
+            end = start
+            for raw in reversed(lines):
+                when, by_person = mark(raw)
+                if when is None:  # no answer's line: a prompt's?
+                    written = written_at(raw)
+                    if written is not None and written >= since:
+                        return written
+                    continue
+                if when < since:
+                    return None
+                if by_person:
+                    return when
+    return None
+
+
+def housekeepd_answer(since, path):
+    """The newest time at or after `since` that the operator answered a prompt of housekeepd's agent on its page or by a
+    push button (see above), read in housekeepd's schema from the answers store at `path`; None when no store is set or
+    there is no such answer. sqlite3.Error when the store can't be read: none there, a locked one, or a table that is
+    not what it was."""
+    if not path:
+        return None
+    db = sqlite3.connect(f'file:{quote(path)}?mode=ro', uri=True, timeout=STORE_WAIT_S)
+    try:
+        # typeof: a text in the column would sort above every number and hide the answers
+        return db.execute("SELECT MAX(answered) FROM agent_prompts WHERE who IN ('page', 'push') "
+                          "AND typeof(answered) IN ('real', 'integer') AND answered >= ?", (since,)).fetchone()[0]
+    finally:
+        db.close()
+
+
+def read_store(since, store):
+    """(newest answer at or after `since`, why it can't be read) for the store at `store`: (None, None) with no store
+    set, and (None, the reason) for a store that can't be read, or whose path is relative: that would name a file of the
+    folder a session is in, which a checkout can bring along."""
+    if store and not os.path.isabs(store):
+        return None, f"the answers store {store} can't be read (its path must be absolute, or start with ~)"
+    try:
+        return housekeepd_answer(since, store), None
+    except sqlite3.Error as error:
+        return None, f"the answers store {store} can't be read ({error})"
+
+
+def last_seen(now, store):
+    """(when, unread): when a person last wrote a prompt or answered a question or permission prompt, if that was in the
+    last IDLE_MINUTES, else None; and why the store that is set could not be read, else None. Any transcript or store
+    that can't be read counts as one with neither."""
+    projects = config_dir() / 'projects'
+    since = now - IDLE_MINUTES * 60
+    newest, unread = read_store(since, store)
+    for name in glob.glob('*/*.jsonl', root_dir=projects):  # not the subagents', deeper down (see above)
+        try:
+            if os.stat(projects / name).st_mtime < since:
+                continue
+            when = seen_in(projects / name, since)
+        except OSError:
+            continue
+        if when is not None and (newest is None or when > newest):
+            newest = when
+    return newest, unread
+
+
+def span(minutes):
+    if minutes < 1:
+        return 'less than a minute'
+    return f'{minutes} min' if minutes < 120 else f'{minutes // 60} h'
+
+
+def inside(window, now):
+    """Whether the local hour at `now` is inside the window; a window whose end comes before its start runs across
+    midnight."""
+    start, end = window
+    hour = time.localtime(now).tm_hour
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
+def verdict(window, now, last, seen=None, unread=None):
+    """(held, why) for a question asked at `now` with the hours `window`, the last prompt typed at the terminal at
+    `last` (None: unknown), a person last seen in the transcripts or the store at `seen` (None: not in the last
+    IDLE_MINUTES) and why the store that is set could not be read (`unread`; None: read, or none set). A held question's
+    reason says that nobody wrote or answered in a transcript it could read (one that can't be read is skipped), and,
+    with the store unread, why it was not read."""
+    clock = time.strftime('%H:%M', time.localtime(now))
+    hours = shown(window)
+    if not inside(window, now):
+        return False, f'it is {clock}, outside {hours}'
+    if last is not None and (now - last) // 60 < IDLE_MINUTES:
+        typed = span(max(int((now - last) // 60), 0))
+        return False, f'it is {clock}, inside {hours}, but a prompt was typed {typed} ago'
+    if seen is not None and (now - seen) // 60 < IDLE_MINUTES:
+        ago = span(max(int((now - seen) // 60), 0))
+        return False, (f'it is {clock}, inside {hours}, but someone wrote a prompt or answered a question or '
+                       f'permission prompt {ago} ago')
+    none = ('nobody wrote a prompt or answered a question or permission prompt in a transcript it could read in the '
+            f'last {IDLE_MINUTES} min')
+    answers = f'{none}, and {unread}' if unread else f'and {none}'
+    if last is None:
+        return True, f"it is {clock}, inside {hours}, the prompt history can't be read, {answers}, so the clock decides"
+    return True, (f'it is {clock}, inside {hours}, no prompt has been typed at the terminal in any session of this '
+                  f'config folder for {span(int((now - last) // 60))}, {answers}')
+
+
+def now():
+    return float(os.environ.get('ASK_HOLD_NOW') or time.time())
+
+
+def decide(hours, store, status=False):
+    """(held, why, window, problem) right now with these options: window is None when nothing can be held, and problem
+    is what the person must be told (hours that don't read, a store that is set and can't be read), else None. The
+    transcripts and the store are read only when the clock and the history alone would hold; with `status` (the bare
+    command) the store is read whenever it is set and the hours read, so a store that can't be read is said at any
+    hour."""
+    # read as a person types a path: blanks around it dropped (only blanks: unset, as for the hours), a leading ~
+    # expanded
+    store = os.path.expanduser(store.strip()) if store and store.strip() else None
+    try:
+        window = window_of(hours)
+    except ValueError:
+        why = (f"the hours option {hours.strip()!r} doesn't read as HH-HH with two different hours (for example "
+               "00-07), so nothing is held")
+        return False, why, None, why
+    if window is None:
+        return False, 'no hours are set (the `hours` option), so nothing is held', None, None
+    at, last = now(), last_prompt()
+    held, why = verdict(window, at, last)
+    unread = None
+    if held:
+        seen, unread = last_seen(at, store)
+        held, why = verdict(window, at, last, seen, unread)
+    elif status and store:
+        unread = read_store(at, store)[1]
+    return held, why, window, f"{unread}, so answers there don't count" if unread else None
+
+
+def hook():
+    """The hook's answer on stdout: a held question's denial, and a system message for the person when an option is set
+    but doesn't work (on stderr, with exit 0, Claude Code would show it nowhere)."""
+    held, why, window, problem = decide(os.environ.get(HOURS_OPTION), os.environ.get(STORE_OPTION))
+    answer = {}
+    if held:
+        answer['hookSpecificOutput'] = {
+            'hookEventName': 'PreToolUse',
+            'permissionDecision': 'deny',
+            'permissionDecisionReason':
+                f'Held by ask-hold: the user is probably asleep ({why}). {instead(shown(window))}',
+        }
+    if problem:
+        answer['systemMessage'] = f'ask-hold: {problem}'
+    if answer:
+        print(json.dumps(answer))
+    return 0
+
+
+def main():
+    args = [arg.strip().lower().lstrip('-') for arg in sys.argv[1:]]
+    if args == ['hook']:
+        return hook()
+    if args in (['h'], ['help']):
+        print(USAGE)
+        return 0
+    if args not in ([], ['status']):
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        on, load_error = listed()
+        hours, store = saved_options() if on else (None, None)
+    except OSError as error:  # no answer is not "not held": the exit code says it didn't look
+        print(f"ask-hold: could not read the plugin's settings from Claude Code: {error}", file=sys.stderr)
+        return 1
+    if load_error is not None:
+        print(f"not held: ask-hold's hook did not load ({load_error or 'an error with no text'}), so nothing is held")
+        print(LOAD_NOTE)
+        return 0
+    if not on:
+        print('not held: ask-hold is turned off (`claude plugin enable ask-hold@skills-dir` turns it on), so nothing '
+              'is held')
+        print(SAVED_NOTE)
+        return 0
+    held, why, window, problem = decide(hours, store, status=True)
+    print(f'{"held" if held else "not held"}: {why}')
+    print(SAVED_NOTE)
+    if problem and window is not None:  # hours that don't read are the verdict's own reason
+        print(f'ask-hold: {problem}', file=sys.stderr)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

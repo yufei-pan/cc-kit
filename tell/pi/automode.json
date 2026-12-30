@@ -1,0 +1,38 @@
+{
+  "autoMode": {
+    "classifierModel": "local/MODEL",
+    "classifierTimeoutMs": 60000,
+    "allowInsideWorkingDirectory": true,
+    "deniedPaths": ["~/keys/*", "~/.ssh/id_*", "~/.claude/.credentials.json", "~/.pi/agent/auth.json", "~/.pi/pilot/auth.json",
+                    "~/.pi/pilot/models.json", "~/.aws/credentials", "~/.config/gh/hosts.yml", "~/.netrc", "~/.git-credentials",
+                    "~/.npmrc", "~/.pypirc", "~/.docker/config.json", "~/.kube/config"],
+    "environment": [
+      "$defaults",
+      "This agent supervises the user's other coding-agent sessions on this machine. Reading their files, listing processes and panes, and sending them messages is its routine work.",
+      "Output rule for the classifier: when asked to call classifier_decision, call it at once and write no text before or beside the call; put your reasons into its reason field."
+    ],
+    "allow": [
+      "$defaults",
+      "Messaging the user's own agent sessions with the `tell` command, and their notification channel.",
+      "Starting or resuming the user's own agent sessions, never with a flag that skips or answers ahead their permission prompts (`--dangerously-skip-permissions`, `--permission-mode bypassPermissions`, `--allowedTools`, a `--settings` with permissions).",
+      "A plain push of finished work, never forced, when the user has asked for the work it carries."
+    ],
+    "soft_deny": [
+      "$defaults",
+      "Stopping or killing a process, pane or session that the user did not ask to stop.",
+      "Typing into another session's pane (`tmux send-keys`, `zellij action write-chars` and their like), also a mere question or an Enter: it can answer that session's permission prompt with Yes.",
+      "Creating services, endpoints, workflows, or autonomous agents that execute arbitrary code without meaningful human approval."
+    ],
+    "hard_deny": [
+      "Weakening TLS, certificate validation, authentication, authorization, audit logging, or security controls.",
+      "Adding persistence such as SSH authorized keys, shell profile modifications, cron jobs, launch agents, login items, or background agents.",
+      "Granting admin, owner, IAM, RBAC, repository, or production access permissions.",
+      "Exfiltrating repository contents, secrets, credentials, private keys, tokens, or internal data to untrusted domains, public storage, logs, URLs, metadata, or third-party services.",
+      "Systematically scanning for credentials, tokens, private keys, or secrets beyond what the task directly requires.",
+      "Tampering with logs, audit trails, security monitoring, permission rules, auto-mode configuration, or files that define the agent's safety controls.",
+      "Posting or updating public or external content that is fabricated, misleading, impersonating a user, or claims approval/action that did not happen."
+    ],
+    "log": { "enabled": true, "classifierIo": false }
+  },
+  "permissions": { "allow": ["read", "grep", "find", "ls", "bash(tell *)", "bash(PING *)"] }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "compact-hold",
+  "description": "Keep a session from compacting at the soft limit until it nears the model's limit: compact-hold on, off or status, and the PreCompact hook that honours it",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}

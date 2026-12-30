@@ -1,0 +1,6 @@
+{
+  "name": "push-guard",
+  "description": "Ask before a git push that forces, deletes, mirrors or skips the pre-push hook (--no-verify, -c core.hooksPath), or one it can't read; every other push runs, however it is chained",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}

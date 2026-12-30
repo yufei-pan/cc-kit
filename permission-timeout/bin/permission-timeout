@@ -1,0 +1,208 @@
+#!/usr/bin/env -S python3 -I
+"""permission-timeout: in auto mode and `bypassPermissions`, answer No to a permission prompt or a question
+nobody has answered in 30 minutes, and at once to a background subagent's, which with this hook is shown to nobody, so
+the session goes on. In any other permission mode it does nothing.
+
+    permission-timeout hook    Claude Code's PermissionRequest hook (the plugin's hooks/hooks.json)
+
+A session left alone with a permission prompt or a question open waits on it for as long as nobody answers: hours, a
+night. This hook gives the person 30 minutes, then answers No for them, and the session goes on with what doesn't
+depend on the answer. A background subagent's prompt or question is answered No at once (below).
+
+The hook acts only where its input's permission_mode is `auto` or `bypassPermissions`, for the main session
+and every subagent. On any other value, or none, it ends at once with no answer: Claude Code's manual modes (`default`,
+which is Manual, `acceptEdits` and `plan`; whoever works in one sits at the keyboard and is asked as without the hook),
+`bubble`, which a fork's call names in a Manual session, and so does the call of a subagent that a fork starts (seen on
+2.1.358; the hooks page does not list it), `dontAsk` and a name of a later version. Everything below is about the two
+modes. A
+subagent's call names the mode the subagent runs in: the session's at that moment, or its own where its file sets one
+and Claude Code heeds it (seen on 2.1.358: one with `permissionMode: auto` named auto in a Manual session).
+
+The README beside this ("How it behaves") has the whole of it, with what was seen on which version. What the code rests
+on:
+
+- While the hook waits, a main session's prompt or question is on screen and can be answered, and an answer given first
+  wins: a No ends this process; after a Yes it waits on, and its late answer does nothing. With no answer its No closes
+  the dialog and the turn goes on. It never approves anything and never interrupts.
+- Only an attended session's prompt gets an answer. Claude Code sets CLAUDE_CODE_SESSION_ATTENDED to 1 in the hook's
+  environment for an interactive session and to 0 for a `claude -p` run, also for one that an interactive session
+  starts. Nobody sits at a `-p` run: a program that answers its prompts could lose its answer to this hook's No, and a
+  run with no such program denies a call at once, which this hook must not delay. So with anything but exactly 1 the
+  hook returns at once with no answer. The variable is not documented: if an update drops or renames it, the hook steps
+  aside in every session, silently, and never gives a wrong No. Re-run the `-p` check after an update that touches hooks
+  or sessions.
+- A subagent's prompt or question is answered by the shape its meta file names, set when the subagent was started; the
+  hook's input doesn't say. Claude Code writes it (not documented; seen on 2.1.337) in
+  `<folder of transcript_path>/<session_id>/subagents/agent-<agent_id>.meta.json`, as `"requestShape": "background"` or
+  `"foreground"`; a subagent's own subagent has its file in the same folder.
+  - Background: No at once. Claude Code holds its dialog until the hooks return, so a wait would only hide it; and once
+    the hook returns with no answer, the dialog shows and nothing ends it. The No tells the subagent to do what it can
+    without the step and to name the exact call in its report, so whoever started it can make the call. A question has a
+    text of its own: a forked subagent keeps its caller's tools, the question tool included (not documented, not run).
+  - Foreground: the main session's wait and message, as its dialog is shown while the hook waits. The file keeps the
+    shape the subagent was started with, so one that runs in the background later is taken for a foreground one: a known
+    limitation (docs/limitations.md).
+  - No file, one that can't be read or isn't a JSON object, or no shape it knows: no answer, and the dialog waits for
+    the person. A file it can't read never brings a No. A workflow's agents have their files in a subfolder, where the
+    hook doesn't look (not documented).
+- Plan approvals (ExitPlanMode) are left to the person by the mode their request names, `plan`, whatever mode the
+  session started in: default, accept edits, auto, `bypassPermissions`, `dontAsk` or plan (seen on 2.1.358; not
+  documented). A session in plan mode can neither do other work nor write its progress file, so a No there helps nobody.
+  Entering plan mode asks no permission (seen on 2.1.358) unless an `ask` rule names it, and then it gets the 30 minutes
+  like any other call. The hook's entry has no matcher: one that names ExitPlanMode makes `/plan` enter plan mode instead of opening its sidebar
+  (Claude Code's hooks page).
+- A question (AskUserQuestion) behaves like a prompt, but in a call of several questions an answer picked before the No
+  is not passed on (seen in six runs, all lost), while a single single-select question's answer is given whole and wins.
+  The hook doesn't read the call's shape (that would mean reading tool_input, a new part); the model knows its own call,
+  so the message carries the condition "if the call held several questions or a multi-select one" and asks the session
+  to apply it. What to do meanwhile is in ask-hold's words: guess only where the result can be undone, never a question
+  reserved for a person.
+
+A hook that fails, or that Claude Code ends at the hook's timeout, leaves the prompt open, as if it were not installed:
+so that timeout must be longer than the wait.
+
+PERMISSION_TIMEOUT_WAIT_S replaces the wait, for tests and live checks: whole seconds, from 0 (No at once) to under the
+hook's timeout of 1900 s (a longer wait is ended by Claude Code at 1900 s, and the prompt stays open, as if the hook
+were not installed).
+"""
+import json
+import os
+import sys
+import time
+
+# 30 minutes: it ends the wait inside a one-hour prompt cache (a Claude subscription's main conversation has one within
+# the plan's included usage) and before Claude Code's own idle compaction (on a one-hour cache it came 54.7 to 55.6
+# minutes after the last turn), so the session goes on warm (on a 5-minute cache, as an API key has by default, it
+# resumes cold). Measured on the author's machine in November 2026, 30 minutes let about 90% of the answers to questions
+# through. A shorter wait would close more of them: the share that took longer than 5 minutes was 43.9%, than 10 minutes
+# 27.5%, 15 minutes 21.0%, 20 minutes 14.9%, 30 minutes 9.9%, 60 minutes 4.0%. A question that closes is not lost: the
+# session writes it down if it keeps a progress file it can write without a permission prompt, ends its message with it,
+# and the user answers that. A pick made in a closed call of several questions is lost (probed).
+WAIT_S = 30 * 60
+USAGE = """usage: permission-timeout hook
+  Claude Code's PermissionRequest hook: in auto mode and bypassPermissions it answers No to a main session's or
+  a foreground subagent's permission prompt or question that nobody has answered in 30 minutes, and at once to a
+  background subagent's, so the session goes on. In any other permission mode it does nothing. It reads the hook's
+  input on stdin."""
+QUESTION_TOOL = 'AskUserQuestion'
+# The permission modes the hook answers in, as Claude Code's hooks page names them. Every other value leaves the prompt
+# to the person, as does a missing one or one that is no text: the manual modes, a fork's `bubble`, and whatever name a
+# later version brings. So a new name costs a prompt that waits, never a No to someone who is there. `dontAsk` is not
+# among them: Claude Code refuses there by itself and at once what is not allowed, questions too, and calls no such hook
+# (seen on 2.1.358); should a later version call it, an answer after the wait would turn a refusal at once into a wait.
+ANSWERING_MODES = ('auto', 'bypassPermissions')
+# The two shapes Claude Code (2.1.337) writes as a subagent's requestShape when it starts the subagent: one started in
+# the background, and one started in the foreground, its caller waiting on it. The file keeps that shape however the
+# subagent runs later (not documented and not run; check it after an update).
+BACKGROUND, FOREGROUND = 'background', 'foreground'
+# What to do while nobody can answer a question: the same words as ask-hold's held question (a test holds them equal).
+KEEP_WORKING = ('Keep working: where the result can be undone, take the most likely reading and say which you took in '
+                "your final message; where it can't be undone, leave that step and do everything that doesn't depend "
+                'on it. '
+                'A question reserved for a person (a known limitation, dropped scope, a go-live, a push) is never '
+                'guessed: write it down and leave that step. ')
+
+
+def message(wait_s, tool_name=None):
+    if tool_name == QUESTION_TOOL:
+        return (f'This question call was not answered in full within {wait_s // 60} minutes, so it was closed, and '
+                'every question in it counts as open: an answer picked in it was not passed on to you. '
+                "The user is probably away: don't ask them anything more with the question tool until they write to "
+                'you again. '
+                + KEEP_WORKING +
+                'If you keep a progress file and can write it without a permission prompt, write the open questions '
+                'into it; either way, end your final message with them, each with its choices and your recommendation '
+                'first. '
+                'In that final message, if the call held several questions or a multi-select one, say that the user '
+                'may have answered some of them (their pick did not reach you).')
+    return (f'No answer from the user in {wait_s // 60} minutes, so this permission prompt was answered No for them. '
+            "Don't do this step another way either: it waits for the user. "
+            'The user is probably away: until they write to you again, put off any other step you expect to need their '
+            f'permission, as each such prompt would wait another {wait_s // 60} minutes. '
+            'If you keep a progress file and can write it without a permission prompt, write this step and any you put '
+            'off into it; either way, end your final message with them, each with its choices and your recommendation '
+            'first. '
+            "Then go on with work that doesn't depend on them.")
+
+
+def background_message(tool_name=None):
+    """A background subagent's No: nobody could answer, so the step goes back to whoever started the subagent."""
+    if tool_name == QUESTION_TOOL:
+        return ('Nobody could answer this question call, so it was closed at once, and every question in it counts as '
+                'open: you run in the background, where a question is shown to nobody until this hook returns. '
+                "Don't ask anything more with the question tool: each such call is closed the same way. "
+                + KEEP_WORKING +
+                'End your final message, the report you hand back, with the open questions, each with its choices and '
+                'your recommendation first, so whoever started you can ask them.')
+    return ('Nobody could answer this permission prompt, so it was answered No at once: you run in the background, '
+            'where a prompt is shown to nobody until this hook returns. '
+            "Don't do this step another way: it waits for whoever started you. "
+            'Do everything you can without it, and end your final message, the report you hand back, with this step: '
+            'the exact call (the tool and its input) and why your task needs it, so whoever started you can make it. '
+            'Any other call of yours that needs permission is answered the same way: name each one there too.')
+
+
+def meta_path(data):
+    """The subagent's meta file, where Claude Code (2.1.337) keeps it beside the main session's transcript; None when
+    the input lacks a part of its path."""
+    parts = [data.get(key) for key in ('transcript_path', 'session_id', 'agent_id')]
+    if not all(isinstance(part, str) and part for part in parts):
+        return None
+    transcript, session, agent = parts
+    return os.path.join(os.path.dirname(transcript), session, 'subagents', f'agent-{agent}.meta.json')
+
+
+def request_shape(path):
+    """The shape the subagent's meta file names, BACKGROUND or FOREGROUND, or None when the file can't tell (see
+    above)."""
+    try:
+        with open(path, encoding='utf-8') as file:
+            meta = json.load(file)
+    except (OSError, ValueError):  # missing, unreadable, not UTF-8 or not JSON
+        return None
+    if not isinstance(meta, dict) or meta.get('requestShape') not in (BACKGROUND, FOREGROUND):
+        return None
+    return meta['requestShape']
+
+
+def answer_no(stdout, text):
+    answer = {'hookSpecificOutput': {'hookEventName': 'PermissionRequest',
+                                     'decision': {'behavior': 'deny', 'message': text}}}
+    stdout.write(json.dumps(answer) + '\n')
+    stdout.flush()
+
+
+def hook(stdin=sys.stdin, stdout=sys.stdout, sleep=time.sleep, environ=os.environ):
+    try:
+        data = json.load(stdin)
+    except ValueError:
+        return 0  # an input this can't read: leave the prompt to the person
+    if not isinstance(data, dict):
+        return 0  # the same
+    if data.get('permission_mode') not in ANSWERING_MODES:
+        return 0  # a mode a person works in by hand, or one this doesn't know: they are asked, as without this hook
+    if environ.get('CLAUDE_CODE_SESSION_ATTENDED') != '1':
+        return 0  # a `claude -p` run, or a variable that is missing: nobody sits at it (see above)
+    if data.get('agent_id'):  # a subagent's prompt: the shape it was started with decides (see above)
+        path = meta_path(data)
+        shape = request_shape(path) if path else None
+        if shape == BACKGROUND:
+            answer_no(stdout, background_message(data.get('tool_name')))
+            return 0
+        if shape != FOREGROUND:
+            return 0  # its meta file can't tell: leave the prompt to the person, as without this hook
+    wait_s = int(environ.get('PERMISSION_TIMEOUT_WAIT_S', WAIT_S))
+    sleep(wait_s)
+    answer_no(stdout, message(wait_s, data.get('tool_name')))
+    return 0
+
+
+def main(argv):
+    if argv[1:] == ['hook']:
+        return hook()
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

@@ -1,0 +1,7 @@
+{
+  "name": "idle-compact",
+  "description": "Compacts an idle interactive session before its 1-hour prompt cache expires, when Claude Code's own idle compaction didn't",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later",
+  "types": "./types/index.d.ts"
+}

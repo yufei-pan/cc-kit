@@ -1,0 +1,9 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/permission-timeout hook", "timeout": 1900}]
+      }
+    ]
+  }
+}

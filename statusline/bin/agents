@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# agents: which model and effort Claude Code subagents asked for, and what they actually ran with.
+#
+#   agents                 subagents of this session (inside Claude Code), else of the latest active one
+#   agents <id-prefix>     subagents of the session whose id starts with <id-prefix>
+#   agents -a [HOURS]      subagents active in the last HOURS (default 24), grouped by session
+#   agents --brief <session.jsonl>
+#                          one line of running subagents ("sonnet/high ×2 · opus/xhigh"), for the status line
+#
+# Requested model/effort come from subagents/agent-*.meta.json; "default" means the Agent call didn't
+# pass one. What ran comes from the transcript: message.model and perTurnEffort of the newest reply.
+# An agent is done when meta.json says finished. Otherwise it counts as running if its transcript changed
+# in the last RUNNING_MIN minutes, and as "stale" if not (its session was closed or killed, usually).
+set -uo pipefail
+PROJECTS=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
+# 15: a working subagent writes its transcript often. Of the gaps between two lines of one 0.010% were over 15 minutes and
+# 0.024% over 10 (the author's machine, 2026-12-08), so a live subagent is rarely shown stale. One silent longer (one
+# long tool call) is shown stale until it writes again; one stopped without a finished mark is shown running for
+# RUNNING_MIN minutes after its last line, then stale.
+RUNNING_MIN=15
+
+die() { echo "agents: $*" >&2; exit 1; }
+
+# A subagent's fields, one line split by \x1f: finished, type, the model and the effort asked for, the model and the effort of its
+# newest real reply, description. That reply is looked for in the last 100 lines (the most seen between two replies: 57,
+# 2026-12-25), so that a big transcript isn't read whole; a half-written last line is skipped. Here and in header()
+# no control character of a file reaches the terminal.
+look() { # <subagent .jsonl>
+  local meta=${1%.jsonl}.meta.json
+  [ -r "$meta" ] || meta=/dev/null
+  tail -n 100 "$1" 2>/dev/null | jq -rRn --rawfile meta "$meta" '
+    (($meta | fromjson? | objects) // {}) as $m
+    | ([inputs | fromjson? | objects | select(.type == "assistant" and .message.model != "<synthetic>")] | last) as $r
+    | [$m.finished // false, $m.agentType // "?", $m.model // "", $m.effort // "",
+       $r.message.model // "", (if $r then $r.perTurnEffort // "-" else "" end), $m.description // ""]
+    | map(tostring | gsub("\\p{Cc}"; " ")) | join("\u001f")' 2>/dev/null
+}
+
+header() { # <session dir>
+  local t=$1.jsonl title cwd
+  title=$(grep -h '"type":"custom-title"' "$t" 2>/dev/null | tail -1 | jq -r '.customTitle // empty | gsub("\\p{Cc}"; " ")' 2>/dev/null)
+  [ -z "$title" ] && title=$(grep -h '"type":"ai-title"' "$t" 2>/dev/null | tail -1 | jq -r '.aiTitle // empty | gsub("\\p{Cc}"; " ")' 2>/dev/null)
+  cwd=$(grep -m1 -o '"cwd":"[^"]*"' "$t" 2>/dev/null | cut -d'"' -f4 | jq -rR 'gsub("\\p{Cc}"; " ")' 2>/dev/null)
+  printf '%s%s  %s%s%s\n' "$bold" "${1##*/}" "${title:-(untitled)}" "${cwd:+  ($cwd)}" "$rst"
+}
+
+table() { # <"MTIME PATH" of each subagent's .jsonl, oldest first>
+  local each fin type req_m req_e ran_m ran_e desc s st c age
+  printf '%-8s %4s  %-18s %-16s %-18s %s\n' STATUS AGE TYPE REQUESTED RAN DESCRIPTION
+  for each in "$@"; do
+    IFS=$'\x1f' read -r fin type req_m req_e ran_m ran_e desc < <(look "${each#* }")
+    s=$((EPOCHSECONDS - ${each%%.*}))
+    if ((s < 60)); then age=${s}s; elif ((s < 3600)); then age=$((s / 60))m
+    elif ((s < 86400)); then age=$((s / 3600))h; else age=$((s / 86400))d; fi
+    if [ "$fin" = true ]; then st=done c=$dim; elif ((s < RUNNING_MIN * 60)); then st=running c=$green; else st=stale c=$yellow; fi
+    printf '%s%-8s%s %4s  %-18s %-16s %-18s %s\n' "$c" "$st" "$rst" "$age" \
+      "${type:-?}" "${req_m:-default}/${req_e:-default}" "${ran_m#claude-}/${ran_e:--}" "$desc"
+  done
+}
+
+# "MTIME PATH" of a session's subagent transcripts, oldest first; with MINUTES, only those changed within it
+transcripts() { # <session dir> [MINUTES]
+  find "$1/subagents" -name 'agent-*.jsonl' ${2:+-mmin -"$2"} -printf '%T@ %p\n' 2>/dev/null | sort -n
+}
+
+brief() { # <session transcript .jsonl>
+  local dir=${1%.jsonl}/subagents j m fin req_m req_e ran_m ran_e fam eff key out=""
+  local -A count=()
+  local order=()
+  [ -d "$dir" ] || return 0
+  while IFS= read -r j; do
+    # A finished one is told by its meta alone, before its transcript is parsed: a session can hold dozens of them, and the
+    # status line cancels a run that is still at work when the next one is due.
+    m=; { IFS= read -r -d '' m < "${j%.jsonl}.meta.json"; } 2>/dev/null; [[ $m == *'"finished":true'* ]] && continue
+    IFS=$'\x1f' read -r fin _ req_m req_e ran_m ran_e _ < <(look "$j")
+    [ "$fin" = true ] && continue
+    fam=${ran_m:-$req_m}; fam=${fam#claude-}; fam=${fam%%-*}   # claude-sonnet-5-5 -> sonnet
+    eff=${ran_e:-$req_e}
+    case $fam in ""|-) fam="?" ;; esac
+    case $eff in ""|-) eff="?" ;; esac
+    key="$fam/$eff"
+    [ -z "${count[$key]:-}" ] && order+=("$key")
+    count[$key]=$(( ${count[$key]:-0} + 1 ))
+  done < <(find "$dir" -name 'agent-*.jsonl' -mmin -"$RUNNING_MIN" 2>/dev/null)
+  for key in "${order[@]}"; do
+    out+="${out:+ · }$key"
+    [ "${count[$key]}" -gt 1 ] && out+=" ×${count[$key]}"
+  done
+  [ -n "$out" ] && printf '%s\n' "$out"
+  return 0
+}
+
+if [ -t 1 ]; then
+  bold=$'\033[1m' dim=$'\033[2m' green=$'\033[32m' yellow=$'\033[33m' rst=$'\033[0m'
+else
+  bold="" dim="" green="" yellow="" rst=""
+fi
+
+case ${1:-} in
+  -h|--help) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 0 ;;
+  --brief) [ -n "${2:-}" ] || die "--brief needs a session transcript path"; brief "$2"; exit 0 ;;
+  -a|--all)
+    hours=${2:-24}
+    [[ $hours =~ ^[0-9]+$ ]] || die "HOURS must be a whole number"
+    mapfile -t sessions < <(find "$PROJECTS" -path '*/subagents/agent-*.jsonl' -mmin -$((hours * 60)) -printf '%T@ %h\n' 2>/dev/null \
+      | sort -n | awk '{sub(/\/subagents$/, "", $2); last[$2] = NR} END {for (s in last) print last[s], s}' | sort -n | cut -d' ' -f2-)
+    [ "${#sessions[@]}" -gt 0 ] || { echo "No subagent activity in the last $hours h."; exit 0; }
+    for s in "${sessions[@]}"; do
+      mapfile -t files < <(transcripts "$s" $((hours * 60)))
+      header "$s"; table "${files[@]}"; echo
+    done
+    exit 0 ;;
+  -*) die "unknown option $1 (see agents --help)" ;;
+esac
+
+if [ -n "${1:-}" ]; then
+  mapfile -t matches < <(find "$PROJECTS" -mindepth 2 -maxdepth 2 -type d -name "$1*" -exec test -e {}.jsonl \; -print 2>/dev/null)
+  [ "${#matches[@]}" -eq 1 ] || die "${#matches[@]} sessions match '$1'${matches:+: ${matches[*]##*/}}"
+  session=${matches[0]}
+elif [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+  session=$(find "$PROJECTS" -mindepth 2 -maxdepth 2 -type d -name "$CLAUDE_CODE_SESSION_ID" 2>/dev/null | head -1)
+  [ -n "$session" ] || { echo "No subagents in this session yet."; exit 0; }
+else
+  session=$(find "$PROJECTS" -path '*/subagents/agent-*.jsonl' -printf '%T@ %h\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+  session=${session%/subagents}
+  [ -n "$session" ] || { echo "No subagents found."; exit 0; }
+fi
+[ -d "$session/subagents" ] || { echo "No subagents in session ${session##*/}."; exit 0; }
+mapfile -t files < <(transcripts "$session")
+header "$session"
+table "${files[@]}"

@@ -1,0 +1,6 @@
+{
+  "name": "agent-handover",
+  "description": "Write a stopped subagent's task and work into one file, for a fresh agent to do only what is left",
+  "author": {"name": "yufei-pan", "url": "https://github.com/yufei-pan"},
+  "license": "GPL-3.0-or-later"
+}
