@@ -265,6 +265,10 @@ and unread. The kit does not advise it.
 
 ### Remove
 
+A running session loses a tool as soon as its link is gone: secret-scrub stops masking in it, push-guard stops asking. So end
+your sessions before you remove one of these two. With another tool a session may show an error about the missing file until
+you type `/reload-plugins` in it.
+
 For each tool, first what stands below for it, then its link:
 
 ```sh
@@ -283,9 +287,6 @@ dropkey() {
 }
 ```
 
-- **A running session loses the tool as soon as its link is gone:** secret-scrub stops masking in it, push-guard stops asking.
-  So end your sessions before you remove secret-scrub. A session may show an error about the missing file until you type
-  `/reload-plugins` in it.
 - If you linked its command into a folder on your PATH, delete that link too.
 - In a second Claude folder a tool has a link, files and settings of its own: run its lines once more with `CLAUDE_CONFIG_DIR`
   set to that folder.
