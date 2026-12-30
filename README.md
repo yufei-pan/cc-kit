@@ -266,9 +266,9 @@ and unread. The kit does not advise it.
 ### Remove
 
 End your sessions first. A running one loses a tool as soon as its link is gone, mostly without a word: secret-scrub no longer
-masks in it, push-guard no longer asks, its next commands run without command-cap's cap, and a session that compact-hold holds
-past the limit is compacted at its next request. idle-compact and side-look can write again into the folder that you have just
-deleted. In a session that goes on all the same, type `/reload-plugins`, or it may show an error about the missing file.
+masks in it, push-guard no longer asks, and its next commands run without command-cap's cap. idle-compact and side-look can
+write again into the folder that you have just deleted. In a session that goes on all the same, type `/reload-plugins`, or it
+may show an error about the missing file.
 
 For each tool, first what stands below for it, then its link:
 
@@ -317,9 +317,10 @@ If you typed `/autocompact 1m` for it, `/autocompact auto` goes back. If you tur
 (`idleCompaction` or another that its README names), that switch goes on holding for Claude Code's own compaction: take it out
 if you want that back.
 
-**compact-hold.** It leaves an empty file for each session that is still held. Delete them: idle-compact leaves such a session
-alone for good when it can't ask compact-hold about it. The second line lets Claude Code prepare compactions in the background
-again:
+**compact-hold.** A session that it holds past its compaction window is compacted at its next request once the tool is gone, also
+when you end it and resume it later: finish there first. The tool leaves an empty file for each session that is still held.
+Delete them: idle-compact leaves such a session alone for good when it can't ask compact-hold about it. The second line lets
+Claude Code prepare compactions in the background again:
 
 ```sh
 rm -rf "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/compact-holds"
