@@ -3844,7 +3844,7 @@ def pooled(jobs, workers):
     """process() of each job in a pool of workers forked from this process (they inherit KNOWN and RULES), sent in
     the order given: (path, store, status, the scan's Stats, masks written) per job, as each finishes. A worker that
     dies (killed for its memory, a crash) breaks the pool: every file not finished yet, in any worker, is
-    `error worker died` (a key search then saves no state: main); multiprocessing.Pool would wait for ever. A kill by
+    `error worker died` (a key search then saves no state of its own: main); multiprocessing.Pool would wait for ever. A kill by
     a memory cap set on the unit is ended by
     systemd (OOMPolicy=stop): the run stops with no state saved, and the next run reads the same files again."""
     import concurrent.futures as cf, multiprocessing
@@ -3929,8 +3929,9 @@ def main():
     state = load_state(state_path) if state_path else {}
     salt, told = told_state(state)
     # Why this run reads every file ('' when it reads only what changed); the pass record's `why`, so an API: a word may
-    # be added, never changed. An older version's state holds no `program`.
-    why = ('--full' if a.full else 'program' if state and state.get('program') != program
+    # be added, never changed. An older version's state holds no `program`. A state of `retry` alone is no earlier run's:
+    # it is what a first run that did not end noted before it wrote into a database (below).
+    why = ('--full' if a.full else 'program' if state.keys() - {'retry'} and state.get('program') != program
            else 'no state' if told is None else '')
     since = None if why else state.get('started', 0) - SLACK_NS
     # A key change: which hand-kept secrets are new is read from the secrets, not from any file's times. Only when
@@ -3943,7 +3944,8 @@ def main():
         fresh = [] if why else [v for h, v in hashes.items() if h not in told]
     FRESH = fresh_rule(fresh) if fresh else None
     why = 'keys' if fresh else why
-    retry = set(state.get('retry', [])) if since is not None else set()
+    # What the last run left. In a full pass too: no scan finds a database's owed clean-up again.
+    retry = set(state.get('retry', []))
     # Where the last scan of each JSONL file ended: path -> [offset, sha256 hex of the bytes before offset]. The
     # hash alone says whether a file's first offset bytes are ones a run scanned clean, whatever file holds them. Only
     # while the program stays the same: a full pass reads every file whole. A key search keeps them: it looks for the new
@@ -4031,6 +4033,12 @@ def main():
                     if sum(1 for x in samples if x[1] == smp[0]) < 10:
                         samples.append((store,) + smp)
             if changes and not a.dry_run:
+                # What is owed is written down before the step that makes it owed. Once the rows are masked no scan
+                # tells that freed pages and the -wal still hold the old text, and this run may be cut off, or (a key
+                # search) save no state: the last state is saved first, this database in its retry.
+                if state_path:
+                    retry.add(path)
+                    save_state(state_path, {**state, 'retry': sorted(retry)})
                 updated, skipped = db_apply(path, changes)
                 by_store[store]['rows rewritten'] += updated
                 if skipped:  # opencode rewrote them while we worked: read again next run
@@ -4136,8 +4144,8 @@ def main():
     print(PASS_RECORD + json.dumps({
         'started': started, 'full': bool(why), 'why': why, 'paths': bool(a.paths), 'read': len(jobs) + len(dbs),
         'rules': rules, 'stored': stored, 'rotating': rotating, 'unread': sorted(unread)}, sort_keys=True), flush=True)
-    # A key search whose worker died left files unsearched, as many as the pool still had: nothing is saved, so the state
-    # keeps the last run's `known` and the next run searches again. A file with a problem of its own is in retry,
+    # A key search whose worker died left files unsearched, as many as the pool still had: this run's state is not saved,
+    # so the last run's `known` stands and the next run searches again. A file with a problem of its own is in retry,
     # without a point: the next run reads it whole, with the new values among its rules.
     cut_short = FRESH and any(s == 'error worker died' for s, _ in problems)
     if state_path and not a.dry_run and not cut_short:

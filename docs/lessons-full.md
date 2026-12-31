@@ -167,3 +167,16 @@ that are older than its first entry have no story here. New entries go last, in 
   the restore, is often written only after the hook has started, so the hook would have to wait for it too.
 - Lesson: when a limitation waits to see something that the host can be made to do, make it do that, on the day the
   limitation is written.
+
+## 2026-12-31 claude-scrub: a database's clean-up is noted before its rows are masked
+- Changed: before it writes into opencode's database, a run saves the last run's state with that database added to
+  `retry`. A database in `retry` gets its clean-up (the rebuild and the emptied write-ahead log) in a full pass too. In
+  a first run the note is a state with `retry` alone, which counts as no state.
+- Why we had to change: three kinds of run forgot the clean-up: one that ended between the masks and the saving of its
+  state (a kill, a reboot), a key search that lost a worker while a reader held the database, and a full pass that came
+  after a held one. The rows were masked, so later runs found nothing to do, while the old text stayed in freed pages or
+  in the write-ahead log.
+- Original design was wrong because: that a step was still to do was written down only at a run's end, with the rest of
+  its state, after the step that made it owed; and a full pass dropped it along with what it reads anew.
+- Lesson: when a first step removes all that would show that a second is needed, write the second down before the first,
+  in a record that a cut-off run leaves behind.

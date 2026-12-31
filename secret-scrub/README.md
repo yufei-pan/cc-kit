@@ -330,6 +330,7 @@ These keep their form: a key may be added, none is renamed or dropped.
   key that got out), `rotating` (of a login that renews itself) and `unread`.
 - **The state**, `~/.local/state/claude-scrub/state.json` (0600): `started`, `program`, `retry`, `points`, and `known` and
   `fingerprint`, salted slow hashes of your keys. A random key can't be read back from those; a common password can be
-  guessed, so change it if that file got out.
+  guessed, so change it if that file got out. It holds `retry` alone where a first run began to mask opencode's database
+  and did not end: the next run finishes that clean-up.
 
 Tests: the kit's README, "Self-test"; their keys are made up.

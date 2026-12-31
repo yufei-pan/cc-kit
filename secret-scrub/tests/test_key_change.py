@@ -39,7 +39,8 @@ def line(t, **kw):
 # does) at sess/die.jsonl; 'stop', the run is killed after its first file; 'full', the state's save fails as on a full
 # disk; 'killed', the run is killed at that save; 'program', the program's hash is another one;
 # 'replaced', the program's file gets a line more after the run started and before it scans (on a copy: Host.tool);
-# 'targets', the default targets are made-up /tmp/pi-* folders; 'stranger', those too, and the run is another account's.
+# 'targets', the default targets are made-up /tmp/pi-* folders; 'stranger', those too, and the run is another account's;
+# 'applied', the run is killed once a database's rows are masked.
 # Each slow_hash is counted in the file `hashes`.
 RUN = r"""
 import os, signal, sys
@@ -72,6 +73,12 @@ if how == 'killed':
     mod.save_state = lambda *a: os.kill(os.getpid(), signal.SIGKILL)
 if how == 'stop':
     mod.pooled = stopping
+if how == 'applied':
+    apply = mod.db_apply
+    def killed(*a):
+        apply(*a)
+        os.kill(os.getpid(), signal.SIGKILL)
+    mod.db_apply = killed
 if how == 'aside':  # sess/p is moved away after the walk, before the scan
     whole = mod.pooled
     def aside(jobs, workers):
@@ -873,6 +880,91 @@ def test_an_opencode_database_nobody_wrote_is_not_scanned_again():
     db.close()
 
 
+def database(h, value, name='sess/opencode.db'):
+    """A database of opencode's as a running one holds it: WAL mode, the connection returned left open, and a tool part
+    rewritten as its output streams in, so that old copies of value lie in freed pages and in the -wal."""
+    os.makedirs(os.path.dirname(f'{h.T}/{name}'), exist_ok=True)
+    db = sqlite3.connect(f'{h.T}/{name}', isolation_level=None)
+    db.execute('pragma journal_mode=wal')
+    db.execute('create table if not exists part (id integer primary key, data text)')
+    row = db.execute('insert into part (data) values (1)').lastrowid
+    for i in range(1, 5):
+        db.execute('update part set data=? where id=?', (json.dumps({'t': ('was ' + value + ' ' + 'x' * 6000) * i}), row))
+    return db
+
+
+def copies(h, value, name='sess/opencode.db'):  # of value's bytes, in the database's file and its -wal
+    found = 0
+    for path in (f'{h.T}/{name}', f'{h.T}/{name}-wal'):
+        if os.path.exists(path):
+            with open(path, 'rb') as f:
+                found += f.read().count(value.encode())
+    return found
+
+
+def hold(db):  # a reader's old snapshot, as a running opencode holds one; `commit` lets it go
+    db.execute('begin')
+    db.execute('select count(*) from part').fetchone()
+
+
+def test_a_run_cut_off_once_a_databases_rows_are_masked_leaves_its_clean_up_to_the_next():
+    # Once the rows are masked no scan finds the old text again, so the clean-up is noted before the first write. With no
+    # earlier state the note is all there is: the next run still says it has none.
+    for name, earlier, why in (('applied', True, ''), ('applied-first', False, 'no state')):
+        h = Host(name)
+        key = r(40)
+        h.wr('keys/k', key + '\n')
+        h.wr('sess/a.jsonl', line('nothing'))
+        if earlier:
+            h.ready()
+        before = h.state() if earlier else {}
+        db = database(h, key)
+        h.run(how='applied', rc=-9)
+        assert copies(h, key) and h.state() == dict(before, retry=[h.T + '/sess/opencode.db']), h.state()
+        out, rec = h.run()
+        assert rec['why'] == why and not copies(h, key) and h.state()['retry'] == [], (name, out, copies(h, key))
+        db.close()
+
+
+def test_a_search_whose_worker_died_keeps_the_clean_ups_its_databases_are_owed():
+    # Such a run saves no state of its own (the old `known` has to stand), and a reader held each database back.
+    h = Host('died-held')
+    new, names = r(40), ('sess/opencode.db', 'sess/second/opencode.db')
+    h.wr('sess/die.jsonl', line('x' * 50) * 200)
+    dbs = [database(h, new, n) for n in names]
+    h.ready()
+    before = h.state()
+    h.wr('keys/new', new + '\n')
+    for db in dbs:
+        hold(db)
+    out, rec = h.run(how='die', rc=1)
+    assert rec['why'] == 'keys' and 'error worker died' in out and out.count('held by') == 2, out
+    assert h.state() == dict(before, retry=[f'{h.T}/{n}' for n in names]), h.state()
+    for db in dbs:
+        db.execute('commit')
+    assert all(copies(h, new, n) for n in names)
+    out, rec = h.run()
+    assert rec['why'] == 'keys' and not any(copies(h, new, n) for n in names) and h.state()['retry'] == [], out
+    for db in dbs:
+        db.close()
+
+
+def test_a_full_pass_does_the_clean_up_a_database_is_owed():
+    h = Host('owed-full')
+    key = r(40)
+    h.wr('keys/k', key + '\n')
+    for args, how, why in ((['--full'], '', '--full'), ([], 'program', 'program')):
+        db = database(h, key)
+        hold(db)
+        out, rec = h.run()
+        assert 'held by' in out and h.state()['retry'] == [h.T + '/sess/opencode.db'], out
+        db.execute('commit')
+        assert copies(h, key)
+        out, rec = h.run(*args, how=how)
+        assert rec['why'] == why and not copies(h, key) and h.state()['retry'] == [], (why, out, copies(h, key))
+        db.close()
+
+
 def test_the_words_of_the_record_and_the_reason():
     # Other programs read `full` (every file's text was read), and the reason's line is right under the summary
     h = Host('words')
@@ -965,7 +1057,10 @@ tests = (test_a_new_key_is_masked_in_every_old_file_by_the_next_run_with_no_full
          test_only_the_program_the_option_or_a_state_that_does_not_read_starts_a_full_pass,
          test_a_run_whose_program_was_replaced_records_the_one_it_ran,
          test_the_state_holds_no_value_and_nothing_a_short_one_is_guessed_from_quickly,
-         test_an_opencode_database_nobody_wrote_is_not_scanned_again, test_the_words_of_the_record_and_the_reason,
+         test_an_opencode_database_nobody_wrote_is_not_scanned_again,
+         test_a_run_cut_off_once_a_databases_rows_are_masked_leaves_its_clean_up_to_the_next,
+         test_a_search_whose_worker_died_keeps_the_clean_ups_its_databases_are_owed,
+         test_a_full_pass_does_the_clean_up_a_database_is_owed, test_the_words_of_the_record_and_the_reason,
          test_the_search_finds_every_form_a_scan_masks,
          test_a_search_word_is_never_a_short_common_one)
 if __name__ == '__main__':
