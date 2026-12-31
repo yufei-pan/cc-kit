@@ -62,7 +62,7 @@ def compacted_since(transcript, moment):
             try:
                 entry = json.loads(line)
                 if entry.get('subtype') != 'compact_boundary' or 'messagesSummarized' in entry.get('compactMetadata', {}):
-                    continue  # a partial summary keeps what was chosen; the field is not documented, and not yet seen
+                    continue  # a partial summary (the rewind menu's) keeps what was chosen; the field is not documented
                 if datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp() > moment:
                     return True
             except (ValueError, KeyError, TypeError, AttributeError):
@@ -75,7 +75,8 @@ def hold_stands(marker, transcript):
 
 
 def newest_turn(path):
-    """The transcript's newest real model turn as (prompt tokens, refused since), or None if it has none."""
+    """The transcript's newest real model turn as (prompt tokens, refused since), or None if it has none. A summary made
+    after it stands for a small one: what it left is less, and the next turn tells how much."""
     size = path.stat().st_size
     window = TAIL_BYTES
     with path.open('rb') as fh:
@@ -98,11 +99,14 @@ def newest_turn(path):
 
 
 def read_entry(line):
-    """An assistant entry as (prompt tokens, error text if Claude Code wrote it), or None for the rest."""
-    if b'"assistant"' not in line:
+    """An assistant entry as (prompt tokens, error text if Claude Code wrote it), a compaction, full or partial, as
+    (1, None), or None for the rest."""
+    if b'"assistant"' not in line and b'"compact_boundary"' not in line:
         return None
     try:
         entry = json.loads(line)
+        if entry.get('subtype') == 'compact_boundary':
+            return 1, None
         if entry.get('type') != 'assistant':
             return None
         message = entry['message']

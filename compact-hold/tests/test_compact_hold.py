@@ -310,6 +310,40 @@ def test_an_overflow_already_recovered_from_does_not_count(env, transcript):
     assert hook(env, transcript) == BLOCK
 
 
+# A summary made after the newest turn: that turn's size is no longer the context's
+PARTIAL = {'trigger': 'manual', 'preTokens': 900_000, 'messagesSummarized': 40, 'postTokens': 890_000}  # as 2.1.358 writes it
+
+
+def test_a_partial_summary_at_the_ceiling_keeps_the_hold(env, transcript):
+    hold_on(env)
+    write_main(transcript, turn(900_000), boundary(5, **PARTIAL))
+    assert hook(env, transcript) == BLOCK
+
+
+def test_a_partial_summary_after_a_refusal_keeps_the_hold(env, transcript):
+    hold_on(env)
+    write_main(transcript, turn(800_000), synthetic('Prompt is too long'), boundary(5, **PARTIAL))
+    assert hook(env, transcript) == BLOCK
+
+
+def test_a_refusal_after_a_partial_summary_still_rescues(env, transcript):
+    hold_on(env)
+    write_main(transcript, turn(900_000), boundary(5, **PARTIAL), synthetic('Prompt is too long'))
+    assert hook(env, transcript) == ALLOW
+
+
+def test_the_turn_after_a_partial_summary_tells_the_size(env, transcript):
+    hold_on(env)
+    write_main(transcript, turn(900_000), boundary(5, **PARTIAL), turn(CEILING))
+    assert hook(env, transcript) == ALLOW
+
+
+def test_a_hold_set_after_a_full_compaction_is_kept(env, transcript):
+    write_main(transcript, turn(900_000), boundary(-5))
+    hold_on(env)
+    assert hook(env, transcript) == BLOCK
+
+
 def test_quoted_prompt_too_long_does_not_count(env, transcript):
     hold_on(env)
     quoted = json.dumps({'type': 'user', 'message': {'content': synthetic('Prompt is too long')}})

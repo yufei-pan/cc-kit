@@ -149,3 +149,21 @@ that are older than its first entry have no story here. New entries go last, in 
   it, as if the file could not move.
 - Lesson: ask the host where its file is, at each use: don't find it by its layout and don't remember it, as it can
   move, and a folder on the way can be a link.
+
+## 2026-12-31 compact-hold: a summary newer than every turn keeps the hold
+- Changed: when a summary's line in the transcript is newer than the newest model turn (a partial one, or a full one from
+  before the hold was set), the hook no longer takes that turn's size, or a refusal beside it, for the context's: the hold
+  stands, and the next turn tells the new size. Before, a held session at 850K tokens or more, or one that had been
+  refused as too long, was compacted whole at the next prompt after a partial summary from the rewind menu, and the hold
+  ended.
+- Why only now: how such a summary stands in a transcript was not known, so the known limitation waited for one to turn up,
+  and none did in two months. A test session made one in minutes (Claude Code 2.1.358), and the limitation turned out to be
+  real: seen live with the old version, gone with the new one.
+- Tried with it and left: (1) the size that the summary's line itself names (`postTokens`, not documented): it leaves out
+  the system prompt and the tools, and one request later the true size is there. (2) A PostCompact hook that ends the hold
+  in place of the transcript's read: it runs for a partial summary too, with the same input; before the compaction is
+  written; and not at all when Esc is pressed while a SessionStart hook runs, though the compaction lands. (3) Following the
+  conversation by each line's parent, for the menu's "Restore conversation": the new prompt's line, the only one that shows
+  the restore, is often written only after the hook has started, so the hook would have to wait for it too.
+- Lesson: when a limitation waits to see something that the host can be made to do, make it do that, on the day the
+  limitation is written.

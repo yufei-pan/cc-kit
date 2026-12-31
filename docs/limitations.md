@@ -30,15 +30,16 @@ secret-scrub's are in [secret-scrub/limitations.md](../secret-scrub/limitations.
 - Revisit when: Claude Code rewords this error, or marks it with a field that says compaction fixes it.
 - Approved: 2026-11-04, 2026-11-05.
 
-### compact-hold: a partial summary can still lead to a full compaction
+### compact-hold: "Restore conversation" past 850K doesn't keep the hold
 - Kind: known limitation.
-- What the operator sees: in a held session at 850K or more, or right after `Prompt is too long`, they run "Summarize
-  from here" to stay held. The next request compacts the session fully anyway, and the hold ends.
-- Why: the hook still reads the last turn's size or error, which don't reflect the summary. How a partial summary stands
-  in a transcript is not documented and none was seen there yet, so a fix couldn't be tested against a real one.
-- Revisit when: a real partial summary appears in a transcript (its `compactMetadata.messagesSummarized`). The fix is
-  then about four lines in `newest_turn`, using the boundary's `postTokens`.
-- Approved: 2026-11-05.
+- What the operator sees: in a held session at 850K tokens or more, or right after `Prompt is too long`, they pick
+  "Restore conversation" in the rewind menu and are back at a smaller context. The next prompt compacts the session
+  anyway, and the hold ends. "Summarize from here" keeps it.
+- Why: the hook takes the newest turn in the transcript, and that is the one left behind. Only the new prompt's line shows
+  the restore, by the line that it follows, and it is often written only after the hook has started (seen on 2.1.358): the
+  hook would have to wait for it and follow the conversation line by line, two parts more for a rare case.
+- Revisit when: somebody loses a held session's context this way, or the hook's input names the context's size.
+- Approved: 2026-12-31.
 
 ### compact-hold: a held session's subagents compact at their own limit
 - Kind: known limitation.

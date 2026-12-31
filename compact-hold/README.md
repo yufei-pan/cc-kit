@@ -24,14 +24,19 @@ the one the hold keeps (the hook's input names the agent, `agent_id`; seen on 2.
 
 A hold ends at any full compaction of the session recorded in its own transcript (`/compact`, 850K, `Prompt is too
 long`), because what it kept is gone; run `compact-hold on` again to keep the new context. A partial summary from
-the rewind menu doesn't end it (Claude Code marks one with `messagesSummarized`: not documented, and not yet seen in a
-transcript), though at 850K or right after `Prompt is too long` the next request can still compact fully (a known
-limitation). An image or a request that is too large doesn't release a hold: each of those errors prints its own way
-out, often one that keeps the context. A hold also stops Claude Code's own idle compaction (it runs only on a one-hour
-prompt cache, once a session has been idle 54 minutes; check it after an update).
+the rewind menu doesn't end it, even at 850K or after `Prompt is too long`: the hold stands, and the next turn tells the
+new size (Claude Code marks such a summary with `messagesSummarized`: not documented, seen on 2.1.358). An image or a
+request that is too large doesn't release a hold: each of those errors prints its own way out, often one that keeps the
+context. A hold also stops Claude Code's own idle compaction (it runs only on a one-hour prompt cache, once a session has
+been idle 54 minutes; seen on 2.1.358: it asks the hook, as `auto`).
+
+Why the hook reads the transcript, and no PostCompact hook ends the hold (tried on 2.1.358): that one runs after a partial
+summary too, with nothing in its input that says so; it runs before the compaction is written, which a session that is
+closed at that moment then never gets; and an Esc while a SessionStart hook runs lets a compaction land without it.
 
 From 850K tokens up a hold no longer holds: any automatic compaction runs there, Claude Code's own idle one too (not
-tried with the idle one).
+tried with the idle one). Going back with "Restore conversation" in the rewind menu does not change that for the next
+prompt (a known limitation); "Summarize from here" does.
 
 850K: the largest one-step jump seen was 125K tokens, so a held session at 850K still has room for its next step inside
 a 1M window.
@@ -79,8 +84,8 @@ form); an unheld session behaves as without it.
 ## Known limitations
 
 In the kit's `docs/limitations.md`: one huge step can fail a request while compaction waits; a held session can stick on
-a too-large error with a wording it doesn't know; a partial summary can still lead to a full compaction; a held
-session's subagents and teammates compact at their own limit.
+a too-large error with a wording it doesn't know; "Restore conversation" past 850K doesn't keep the hold; a held session's
+subagents and teammates compact at their own limit.
 
 ## Tests
 
